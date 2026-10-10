@@ -26,6 +26,7 @@ import { useFormatLocale } from '@/lib/hooks/use-format-locale'
 import { getSignedUrl, type GigAttachment } from '@/lib/supabase/storage'
 import { useCompany } from '@/lib/hooks/use-company'
 import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
+import { invoiceEmail, emailLang } from '@/lib/invoice-email-templates'
 
 type Expense = {
   id: string
@@ -48,7 +49,7 @@ type Invoice = {
   total: number
   currency: string | null
   gig_id: string | null
-  client: { name: string; email?: string | null }
+  client: { name: string; email?: string | null; invoice_language?: string | null }
 }
 
 type SendInvoiceDialogProps = {
@@ -81,23 +82,21 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
     if (open && invoice) {
       loadAttachments()
       setEmail(invoice.client.email || '')
-      const companyName = company?.company_name || ''
-      const currencyLabel =
-        invoice.currency === 'EUR' ? '€' : invoice.currency === 'USD' ? '$' : invoice.currency === 'GBP' ? '£' : 'kr'
-      setSubject(t('emailDefaultSubject', { number: invoice.invoice_number, company: companyName }))
-      setMessage(
-        t('emailDefaultBody', {
-          number: invoice.invoice_number,
-          total: `${invoice.total.toLocaleString(formatLocale)} ${currencyLabel}`,
-          dueDate: format(parseLocalDate(invoice.due_date), 'PPP', { locale: dateLocale }),
-          company: companyName,
-        }),
-      )
+      const { subject, body } = invoiceEmail({
+        lang: emailLang(invoice.client.invoice_language),
+        number: invoice.invoice_number,
+        total: invoice.total,
+        currency: invoice.currency,
+        dueDate: invoice.due_date,
+        company: company?.company_name || '',
+      })
+      setSubject(subject)
+      setMessage(body)
       setSelectedReceipts([]) // Reset selection
       setSelectedDocs([])
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadAttachments uses invoice (already in deps); t/dateLocale/formatLocale/company are stable
-  }, [open, invoice, t, dateLocale, formatLocale, company])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadAttachments uses invoice (already in deps)
+  }, [open, invoice, company])
 
   async function loadAttachments() {
     if (!invoice) {

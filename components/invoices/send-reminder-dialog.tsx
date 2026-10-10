@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react'
 import { useTranslations } from 'next-intl'
+import { reminderEmail, emailLang, paymentLine } from '@/lib/invoice-email-templates'
 import { createClient } from '@/lib/supabase/client'
 import { readJsonSafe } from '@/lib/http'
 import {
@@ -18,10 +19,7 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Loader2, Bell, FileText } from 'lucide-react'
 import { toast } from 'sonner'
-import { format, differenceInDays } from 'date-fns'
-import { parseLocalDate } from '@/lib/dates'
-import { useDateLocale } from '@/lib/hooks/use-date-locale'
-import { useFormatLocale } from '@/lib/hooks/use-format-locale'
+import { differenceInDays } from 'date-fns'
 
 type Invoice = {
   id: string
@@ -45,8 +43,6 @@ export function SendReminderDialog({ invoice, open, onOpenChange, onSuccess, rem
   const t = useTranslations('invoice')
   const tr = useTranslations('invoice.reminder')
   const tc = useTranslations('common')
-  const dateLocale = useDateLocale()
-  const formatLocale = useFormatLocale()
   const [sending, setSending] = useState(false)
   const [email, setEmail] = useState('')
   const [subject, setSubject] = useState('')
@@ -67,50 +63,36 @@ export function SendReminderDialog({ invoice, open, onOpenChange, onSuccess, rem
 
     const { data: membership } = await supabase.from('company_members').select('company_id').limit(1).single()
 
-    let companyName = ''
-    let bankAccount = ''
+    let comp: {
+      company_name: string | null
+      bankgiro: string | null
+      bank_account: string | null
+      iban: string | null
+    } | null = null
     if (membership) {
-      const { data: comp } = await supabase
+      const { data } = await supabase
         .from('companies')
-        .select('company_name, bank_account')
+        .select('company_name, bankgiro, bank_account, iban')
         .eq('id', membership.company_id)
         .single()
-      companyName = comp?.company_name || ''
-      bankAccount = comp?.bank_account || ''
+      comp = data
     }
-    const clientLang = invoice.client.invoice_language || 'sv'
-    const isEnglish = clientLang === 'en'
-    const currencyLabel =
-      invoice.currency === 'EUR' ? '€' : invoice.currency === 'USD' ? '$' : invoice.currency === 'GBP' ? '£' : 'kr'
-    const formattedTotal = `${invoice.total.toLocaleString(formatLocale)} ${currencyLabel}`
+    const lang = emailLang(invoice.client.invoice_language)
 
     setEmail(invoice.client.email || '')
 
-    if (isEnglish) {
-      setSubject(tr('emailDefaultSubjectEn', { number: invoice.invoice_number }))
-      setMessage(
-        tr('emailDefaultBodyEn', {
-          number: invoice.invoice_number,
-          total: formattedTotal,
-          dueDate: format(parseLocalDate(invoice.due_date), 'PPP', { locale: dateLocale }),
-          daysOverdue: String(daysOverdue),
-          bankAccount,
-          company: companyName,
-        }),
-      )
-    } else {
-      setSubject(tr('emailDefaultSubject', { number: invoice.invoice_number }))
-      setMessage(
-        tr('emailDefaultBodySv', {
-          number: invoice.invoice_number,
-          total: formattedTotal,
-          dueDate: format(parseLocalDate(invoice.due_date), 'PPP', { locale: dateLocale }),
-          daysOverdue: String(daysOverdue),
-          bankAccount,
-          company: companyName,
-        }),
-      )
-    }
+    const { subject, body } = reminderEmail({
+      lang,
+      number: invoice.invoice_number,
+      total: invoice.total,
+      currency: invoice.currency,
+      dueDate: invoice.due_date,
+      company: comp?.company_name || '',
+      daysOverdue,
+      paymentLine: comp ? paymentLine(comp, lang) : null,
+    })
+    setSubject(subject)
+    setMessage(body)
   }
 
   async function handleSend() {
