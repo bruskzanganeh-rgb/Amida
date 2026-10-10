@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from 'vitest'
 
 const { mockCreate } = vi.hoisted(() => {
   return { mockCreate: vi.fn() }
@@ -28,6 +28,16 @@ import {
   correctPastDates,
 } from '@/lib/schedule/parser'
 import type { Session } from '@/lib/schedule/parser'
+
+// Fixture dates are in 2026; pin "now" so correctPastDates doesn't roll them
+// forward a year once they are more than 6 months in the past.
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-01-15T12:00:00Z'))
+})
+afterAll(() => {
+  vi.useRealTimers()
+})
 
 describe('sessionsToText', () => {
   it('formats a single session with label and end time', () => {
