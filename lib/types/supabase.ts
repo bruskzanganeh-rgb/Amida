@@ -289,6 +289,7 @@ export type Database = {
           iban: string | null
           id: string
           invoice_prefix: string | null
+          invoice_bcc_email: string | null
           late_payment_interest_text: string | null
           logo_url: string | null
           next_invoice_number: number | null
@@ -318,6 +319,7 @@ export type Database = {
           iban?: string | null
           id?: string
           invoice_prefix?: string | null
+          invoice_bcc_email?: string | null
           late_payment_interest_text?: string | null
           logo_url?: string | null
           next_invoice_number?: number | null
@@ -347,6 +349,7 @@ export type Database = {
           iban?: string | null
           id?: string
           invoice_prefix?: string | null
+          invoice_bcc_email?: string | null
           late_payment_interest_text?: string | null
           logo_url?: string | null
           next_invoice_number?: number | null

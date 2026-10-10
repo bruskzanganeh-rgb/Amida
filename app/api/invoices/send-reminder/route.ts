@@ -74,7 +74,7 @@ export async function POST(request: NextRequest) {
     const { data: company, error: companyError } = await supabase
       .from('companies')
       .select(
-        'company_name, org_number, address, email, phone, bank_account, bankgiro, iban, bic, bank_address, vat_registration_number, late_payment_interest_text, our_reference',
+        'company_name, org_number, address, email, phone, bank_account, bankgiro, iban, bic, bank_address, vat_registration_number, late_payment_interest_text, our_reference, invoice_bcc_email',
       )
       .eq('id', membership.company_id)
       .single()
@@ -161,6 +161,7 @@ export async function POST(request: NextRequest) {
       from: fromAddress,
       replyTo: user.email || undefined,
       to: [to],
+      bcc: company.invoice_bcc_email?.trim() || undefined,
       subject,
       text: message || '',
       html: htmlBody,

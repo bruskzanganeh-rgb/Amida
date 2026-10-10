@@ -68,6 +68,7 @@ type CompanySettings = {
   late_payment_interest_text: string | null
   show_logo_on_invoice: boolean | null
   our_reference: string | null
+  invoice_bcc_email: string | null
   base_currency: string | null
   locale: string | null
   country_code: string | null
@@ -202,6 +203,7 @@ export default function SettingsPage() {
             late_payment_interest_text: company.late_payment_interest_text,
             show_logo_on_invoice: company.show_logo_on_invoice,
             our_reference: company.our_reference,
+            invoice_bcc_email: company.invoice_bcc_email,
             base_currency: company.base_currency,
             locale: personalSettings.locale || 'sv',
             country_code: company.country_code,
@@ -243,6 +245,7 @@ export default function SettingsPage() {
           vat_registration_number: settings.vat_registration_number,
           late_payment_interest_text: settings.late_payment_interest_text,
           our_reference: settings.our_reference,
+          invoice_bcc_email: settings.invoice_bcc_email?.trim() || null,
           base_currency: settings.base_currency,
           country_code: settings.country_code,
         })
@@ -581,6 +584,18 @@ export default function SettingsPage() {
                     className="resize-none"
                   />
                   <p className="text-xs text-muted-foreground">{t('latePaymentInterestHint')}</p>
+                </div>
+
+                <div className="space-y-2">
+                  <Label htmlFor="invoice_bcc_email">{t('invoiceBccEmail')}</Label>
+                  <Input
+                    id="invoice_bcc_email"
+                    type="email"
+                    value={settings?.invoice_bcc_email || ''}
+                    onChange={(e) => setSettings((s) => (s ? { ...s, invoice_bcc_email: e.target.value } : null))}
+                    placeholder={t('invoiceBccEmailPlaceholder')}
+                  />
+                  <p className="text-xs text-muted-foreground">{t('invoiceBccEmailHint')}</p>
                 </div>
 
                 <div className="space-y-2">
