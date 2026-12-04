@@ -3,6 +3,7 @@
 import { useTranslations } from 'next-intl'
 import { useFormatLocale } from '@/lib/hooks/use-format-locale'
 import { parseLocalDate } from '@/lib/dates'
+import { invoicePaymentTermsDays } from '@/lib/invoices/payment-terms'
 
 // Premium color palette (same as PDF)
 const colors = {
@@ -155,6 +156,7 @@ export function InvoicePreview({
 
   // Use client's invoice_language if provided, otherwise fall back to app locale
   const l = getLabels(localeProp || 'sv')
+  const termsDays = invoicePaymentTermsDays(invoiceDate, dueDate, client?.payment_terms)
 
   function formatCurrency(amount: number): string {
     const formatted = amount.toLocaleString(formatLocale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -338,10 +340,10 @@ export function InvoicePreview({
                 <span style={{ fontWeight: 'bold' }}>{referencePerson}</span>
               </div>
             )}
-            {client?.payment_terms && (
+            {termsDays !== null && (
               <div style={{ minWidth: '140px' }}>
                 <span style={{ color: colors.secondary }}>
-                  {client.payment_terms} {l.daysNet}
+                  {termsDays} {l.daysNet}
                 </span>
               </div>
             )}

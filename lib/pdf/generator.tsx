@@ -1,4 +1,5 @@
 import React from 'react'
+import { invoicePaymentTermsDays } from '@/lib/invoices/payment-terms'
 import { Document, Page, Text, View, StyleSheet, Image, renderToBuffer } from '@react-pdf/renderer'
 
 // Using built-in fonts: Helvetica (sans-serif), Times-Roman (serif)
@@ -502,6 +503,7 @@ function InvoicePDF({
 }: GeneratePdfParams) {
   const fmt = (amount: number) => formatCurrencyPdf(amount, currency)
   const l = getLabels(locale)
+  const termsDays = invoicePaymentTermsDays(invoice.invoice_date, invoice.due_date, client.payment_terms)
   const invoiceLines =
     lines && lines.length > 0
       ? lines
@@ -571,7 +573,7 @@ function InvoicePDF({
         {(company.our_reference ||
           invoice.reference_person_override ||
           client.reference_person ||
-          client.payment_terms) && (
+          termsDays !== null) && (
           <View style={styles.invoiceDetailsSection}>
             {company.our_reference && (
               <View style={styles.invoiceDetailItem}>
@@ -591,12 +593,12 @@ function InvoicePDF({
                 </Text>
               </View>
             )}
-            {client.payment_terms && (
+            {termsDays !== null && (
               <View style={styles.invoiceDetailItem}>
                 <Text>
                   <Text style={styles.invoiceDetailLabel}>{l.paymentTerms} </Text>
                   <Text style={styles.invoiceDetailValue}>
-                    {client.payment_terms} {l.daysNet}
+                    {termsDays} {l.daysNet}
                   </Text>
                 </Text>
               </View>
