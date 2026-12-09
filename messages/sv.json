@@ -457,6 +457,11 @@
       "none": "Inga fler uppdrag hos kunden att koppla.",
       "save": "Koppla {count, plural, =0 {uppdrag} other {# uppdrag}}",
       "saved": "{count, plural, other {# uppdrag kopplade}}"
+    },
+    "currency": "Valuta",
+    "importLink": {
+      "title": "Koppla till uppdrag",
+      "hint": "Kundens uppdrag som inte är fakturerade än. Ikryssade uppdrag försvinner från \"Att fakturera\"."
     }
   },
   "expense": {

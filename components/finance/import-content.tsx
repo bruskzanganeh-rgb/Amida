@@ -107,6 +107,8 @@ type InvoiceData = {
   clientMatch?: ClientMatchResult
   selectedClientId?: string | null
   status?: 'sent' | 'paid'
+  currency?: string
+  gigIds?: string[]
 }
 
 type ImportResult = {
@@ -121,6 +123,7 @@ type ImportResult = {
 
 import { EXPENSE_CATEGORIES, categoryLabelStatic } from '@/lib/expenses/categories'
 import { localToday } from '@/lib/dates'
+import { InvoiceGigSuggestions } from '@/components/finance/invoice-gig-suggestions'
 
 const currencies = ['SEK', 'EUR', 'USD', 'GBP', 'DKK', 'NOK']
 
@@ -1254,7 +1257,7 @@ export default function ImportPage() {
                         </div>
                       </div>
                     ) : (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 md:ml-8">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-8 gap-3 md:ml-8">
                         <div>
                           <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
                             {ti('invoiceNumberShort')}
@@ -1333,7 +1336,38 @@ export default function ImportPage() {
                             </SelectContent>
                           </Select>
                         </div>
+                        <div>
+                          <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
+                            {t('currency')}
+                          </label>
+                          <Select
+                            value={(file.data as InvoiceData).currency || 'SEK'}
+                            onValueChange={(v) => updateFileData(file.id, { currency: v })}
+                          >
+                            <SelectTrigger className="h-9 mt-1">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {Array.from(new Set([...currencies, (file.data as InvoiceData).currency || 'SEK'])).map(
+                                (c) => (
+                                  <SelectItem key={c} value={c}>
+                                    {c}
+                                  </SelectItem>
+                                ),
+                              )}
+                            </SelectContent>
+                          </Select>
+                        </div>
                       </div>
+                    )}
+                    {file.type === 'invoice' && typeof (file.data as InvoiceData).selectedClientId === 'string' && (
+                      <InvoiceGigSuggestions
+                        key={(file.data as InvoiceData).selectedClientId as string}
+                        clientId={(file.data as InvoiceData).selectedClientId as string}
+                        subtotal={(file.data as InvoiceData).subtotal}
+                        value={(file.data as InvoiceData).gigIds}
+                        onChange={(gigIds) => updateFileData(file.id, { gigIds })}
+                      />
                     )}
                   </div>
                 </Card>

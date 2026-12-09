@@ -13,6 +13,20 @@ import { getRateServer, type SupportedCurrency } from '@/lib/currency/exchange'
 import { getUserTimeZone } from '@/lib/company-timezone'
 import { todayInTimeZone } from '@/lib/dates'
 
+/** Rate from `currency` to the company's base currency on `date` (today for future dates). */
+async function rateToBase(currency: string, baseCurrency: string, date: string | null): Promise<number> {
+  if (currency === baseCurrency) return 1
+  try {
+    const today = new Date().toISOString().split('T')[0]
+    const rateDate = !date || date > today ? today : date
+    const rate = await getRateServer(currency as SupportedCurrency, baseCurrency as SupportedCurrency, rateDate)
+    if (!Number.isFinite(rate) || rate <= 0) throw new Error('bad rate')
+    return rate
+  } catch {
+    throw new Error('Currency conversion unavailable. This invoice was not saved; please retry.')
+  }
+}
+
 /** Convert amount to the company's base currency. For future dates, uses today's rate. */
 async function toBase(amount: number, currency: string, baseCurrency: string, date: string | null): Promise<number> {
   if (currency === baseCurrency) return amount
@@ -65,6 +79,8 @@ type InvoiceData = {
   selectedClientId?: string | null // null = skapa ny, undefined = använd matchning
   // Invoices sent outside Amida: 'sent' keeps them unpaid. Omitted = 'paid' (historical import).
   status?: 'sent' | 'paid'
+  // Currency read from the invoice; omitted = the company's base currency.
+  currency?: string
   // Gigs this invoice bills; linked in the same transaction as the import.
   gigIds?: string[]
 }
@@ -626,6 +642,10 @@ export async function POST(request: NextRequest) {
         } else {
           if (!companyId) throw new Error('Active company required for import')
           const importedInvoiceId = identity.id
+          // Resolve the base-currency rate before uploading, so a provider outage saves nothing.
+          const reviewedInvoice = fileMeta.data as InvoiceData
+          const invoiceCurrency = reviewedInvoice.currency || baseCurrency
+          const invoiceRate = await rateToBase(invoiceCurrency, baseCurrency, reviewedInvoice.invoiceDate || todayLocal)
           const invoice = await runAccountExternalOperation<{
             id: string
             clientId: string
@@ -678,6 +698,8 @@ export async function POST(request: NextRequest) {
                   vat_amount: invoiceData.vatAmount,
                   total: invoiceData.total,
                   status: invoiceData.status === 'sent' ? 'sent' : 'paid',
+                  currency: invoiceCurrency,
+                  exchange_rate: invoiceRate,
                   original_pdf_url: attachmentUrl,
                 },
                 p_new_client_name: createdNewClient ? invoiceData.clientName : null,

@@ -40,6 +40,7 @@ const InvoiceDataSchema = z.object({
   vatRate: z.number().nonnegative(),
   vatAmount: z.number().nonnegative(),
   total: z.number().nonnegative(),
+  currency: z.enum(['SEK', 'EUR', 'USD', 'GBP', 'DKK', 'NOK', 'CHF', 'CZK', 'PLN', 'BRL']).default('SEK'),
 })
 
 // Schema för administrativa dokument
@@ -141,6 +142,7 @@ TIPS för moms på kvitton:
 - vatRate: 0, 6, eller 25 (default: 25)
 - vatAmount: Momsbelopp (0 om okänt)
 - total: Totalbelopp, null om ej synligt
+- currency: SEK/EUR/USD/GBP/DKK/NOK/CHF/CZK/PLN/BRL (default: SEK)
 
 **För DOKUMENT:**
 - category: EN AV: annual_report, bank_statement, tax_authority, registration, contract, other
@@ -418,7 +420,9 @@ function parseAIResponse(message: Anthropic.Message): ClassifiedDocument {
       const vatRate = parsed.data.vatRate != null ? Number(parsed.data.vatRate) : 25
 
       if (total < 0) {
-        throw new Error('This document contains a credit or refund. Automatic import does not support negative totals; review it manually. Nothing was imported.')
+        throw new Error(
+          'This document contains a credit or refund. Automatic import does not support negative totals; review it manually. Nothing was imported.',
+        )
       }
 
       if (parsed.data.subtotal != null && parsed.data.vatAmount != null) {
@@ -458,6 +462,7 @@ function parseAIResponse(message: Anthropic.Message): ClassifiedDocument {
       parsed.data.vatRate = parsed.data.vatRate != null ? Number(parsed.data.vatRate) : 25
       parsed.data.vatAmount = Number(parsed.data.vatAmount) || 0
       parsed.data.total = Number(parsed.data.total) || 0
+      parsed.data.currency = normalizeCurrency(parsed.data.currency)
     }
   }
 

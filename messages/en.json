@@ -457,6 +457,11 @@
       "none": "No other events from this client to link.",
       "save": "Link {count, plural, =0 {events} one {# event} other {# events}}",
       "saved": "{count, plural, one {# event linked} other {# events linked}}"
+    },
+    "currency": "Currency",
+    "importLink": {
+      "title": "Link to events",
+      "hint": "Events of this client that are not invoiced yet. Ticked events leave \"To invoice\"."
     }
   },
   "expense": {

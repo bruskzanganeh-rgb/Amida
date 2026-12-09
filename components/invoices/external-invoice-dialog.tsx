@@ -6,7 +6,7 @@ import { toast } from 'sonner'
 import { Loader2, FileUp, AlertTriangle } from 'lucide-react'
 import { readJsonSafe } from '@/lib/http'
 import { localToday } from '@/lib/dates'
-import { formatCurrency, type SupportedCurrency } from '@/lib/currency/exchange'
+import { formatCurrency, SUPPORTED_CURRENCIES, type SupportedCurrency } from '@/lib/currency/exchange'
 import {
   Dialog,
   DialogContent,
@@ -40,6 +40,7 @@ type Fields = {
   vatAmount: string
   total: string
   status: 'sent' | 'paid'
+  currency: string
 }
 
 const EMPTY: Fields = {
@@ -51,6 +52,7 @@ const EMPTY: Fields = {
   vatAmount: '',
   total: '',
   status: 'sent',
+  currency: 'SEK',
 }
 
 function num(value: string): number {
@@ -84,10 +86,10 @@ export function ExternalInvoiceDialog({
   useEffect(() => {
     if (open) {
       setFile(null)
-      setFields({ ...EMPTY, invoiceDate: localToday() })
+      setFields({ ...EMPTY, invoiceDate: localToday(), currency: gigs?.[0]?.currency || 'SEK' })
       setImportId(`external-${crypto.randomUUID()}`)
     }
-  }, [open])
+  }, [open, gigs])
 
   const client = gigs?.[0]
   const feeSum = useMemo(() => (gigs || []).reduce((sum, g) => sum + (g.fee || 0) + (g.travel_expense || 0), 0), [gigs])
@@ -114,6 +116,7 @@ export function ExternalInvoiceDialog({
           vatRate: number
           vatAmount: number
           total: number
+          currency: string
         }>
       }>(response)
       const d = response.ok ? result?.data : undefined
@@ -131,6 +134,7 @@ export function ExternalInvoiceDialog({
         vatRate: str(d.vatRate) || f.vatRate,
         vatAmount: str(d.vatAmount) || f.vatAmount,
         total: str(d.total) || f.total,
+        currency: typeof d.currency === 'string' && /^[A-Z]{3}$/.test(d.currency) ? d.currency : f.currency,
       }))
     } catch {
       toast.error(t('external.readFailed'))
@@ -171,6 +175,7 @@ export function ExternalInvoiceDialog({
             vatAmount: num(fields.vatAmount || '0'),
             total: num(fields.total),
             status: fields.status,
+            currency: fields.currency,
             gigIds: gigs.map((g) => g.id),
           },
         },
@@ -300,7 +305,7 @@ export function ExternalInvoiceDialog({
                 onChange={(e) => set('vatAmount', e.target.value)}
               />
             </div>
-            <div className="col-span-2">
+            <div>
               <Label htmlFor="ext-total">{tc('total')}</Label>
               <Input
                 id="ext-total"
@@ -310,13 +315,28 @@ export function ExternalInvoiceDialog({
                 onChange={(e) => set('total', e.target.value)}
               />
             </div>
+            <div>
+              <Label>{t('currency')}</Label>
+              <Select value={fields.currency} onValueChange={(v) => set('currency', v)}>
+                <SelectTrigger className="mt-1">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {Array.from(new Set([...SUPPORTED_CURRENCIES, fields.currency])).map((c) => (
+                    <SelectItem key={c} value={c}>
+                      {c}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
           </div>
 
           {mismatch && client && (
             <p className="flex items-start gap-2 rounded-md bg-amber-50 p-2 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               {t('external.amountMismatch', {
-                invoice: formatCurrency(subtotal, client.currency as SupportedCurrency),
+                invoice: formatCurrency(subtotal, fields.currency as SupportedCurrency),
                 fees: formatCurrency(feeSum, client.currency as SupportedCurrency),
               })}
             </p>
