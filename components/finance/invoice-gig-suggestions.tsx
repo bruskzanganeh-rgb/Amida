@@ -28,11 +28,13 @@ type Gig = {
 export function InvoiceGigSuggestions({
   clientId,
   subtotal,
+  currency,
   value,
   onChange,
 }: {
   clientId: string
   subtotal: number
+  currency: string
   value: string[] | undefined
   onChange: (gigIds: string[]) => void
 }) {
@@ -74,12 +76,14 @@ export function InvoiceGigSuggestions({
   // Pre-select once: the single event whose fee (+ travel) matches the invoice amount.
   useEffect(() => {
     if (!gigs || value !== undefined) return
+    // Amounts are only comparable within the same currency.
     const matches = gigs.filter((g) => {
+      if ((g.currency || 'SEK') !== currency) return false
       const fee = (g.fee || 0) + (g.travel_expense || 0)
       return Math.abs(fee - subtotal) < 1 || Math.abs((g.fee || 0) - subtotal) < 1
     })
     onChange(matches.length === 1 ? [matches[0].id] : [])
-  }, [gigs, value, subtotal, onChange])
+  }, [gigs, value, subtotal, currency, onChange])
 
   if (!gigs || gigs.length === 0) return null
   const selected = new Set(value || [])

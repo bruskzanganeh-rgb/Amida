@@ -39,11 +39,13 @@ describe('reviewed invoice import: external invoices', () => {
 })
 
 describe('reviewed invoice import: currency', () => {
-  it('accepts a three-letter currency', () => {
-    expect(reviewedImportError('invoice', { ...base, currency: 'DKK' })).toBeNull()
+  it('accepts every supported currency', () => {
+    for (const currency of ['SEK', 'EUR', 'USD', 'GBP', 'DKK', 'NOK', 'CHF', 'CZK', 'PLN', 'BRL'])
+      expect(reviewedImportError('invoice', { ...base, currency })).toBeNull()
   })
   it('rejects malformed currency', () => {
     expect(reviewedImportError('invoice', { ...base, currency: 'kr' })).toContain('currency')
     expect(reviewedImportError('invoice', { ...base, currency: 5 })).toContain('currency')
+    expect(reviewedImportError('invoice', { ...base, currency: 'XYZ' })).toContain('currency')
   })
 })

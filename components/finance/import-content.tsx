@@ -123,9 +123,11 @@ type ImportResult = {
 
 import { EXPENSE_CATEGORIES, categoryLabelStatic } from '@/lib/expenses/categories'
 import { localToday } from '@/lib/dates'
+import { SUPPORTED_CURRENCIES } from '@/lib/currency/exchange'
 import { InvoiceGigSuggestions } from '@/components/finance/invoice-gig-suggestions'
 
-const currencies = ['SEK', 'EUR', 'USD', 'GBP', 'DKK', 'NOK']
+// Every currency Amida converts, for both receipts and invoices.
+const currencies: string[] = SUPPORTED_CURRENCIES
 
 // Normalisera leverantörsnamn för matchning
 function normalizeSupplier(supplier: string): string {
@@ -1365,6 +1367,7 @@ export default function ImportPage() {
                         key={(file.data as InvoiceData).selectedClientId as string}
                         clientId={(file.data as InvoiceData).selectedClientId as string}
                         subtotal={(file.data as InvoiceData).subtotal}
+                        currency={(file.data as InvoiceData).currency || 'SEK'}
                         value={(file.data as InvoiceData).gigIds}
                         onChange={(gigIds) => updateFileData(file.id, { gigIds })}
                       />

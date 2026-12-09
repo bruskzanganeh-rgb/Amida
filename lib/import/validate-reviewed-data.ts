@@ -1,3 +1,4 @@
+import { SUPPORTED_CURRENCIES } from '@/lib/currency/exchange'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Validate reviewed values without recomputing amounts or rejecting credits.
@@ -37,8 +38,11 @@ export function reviewedImportError(type: string, data: Record<string, unknown>)
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(data.selectedClientId))
     )
       return 'Choose a valid client.'
-    if (data.currency !== undefined && (typeof data.currency !== 'string' || !/^[A-Z]{3}$/.test(data.currency)))
-      return 'Check currency: use a three-letter currency code.'
+    if (
+      data.currency !== undefined &&
+      (typeof data.currency !== 'string' || !(SUPPORTED_CURRENCIES as string[]).includes(data.currency))
+    )
+      return 'Check currency: choose a supported currency.'
     if (data.status !== undefined && data.status !== 'sent' && data.status !== 'paid')
       return 'Check status: choose sent or paid.'
     if (data.gigIds !== undefined) {

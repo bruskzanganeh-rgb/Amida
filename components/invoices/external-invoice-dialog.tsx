@@ -94,7 +94,10 @@ export function ExternalInvoiceDialog({
   const client = gigs?.[0]
   const feeSum = useMemo(() => (gigs || []).reduce((sum, g) => sum + (g.fee || 0) + (g.travel_expense || 0), 0), [gigs])
   const subtotal = num(fields.subtotal)
-  const mismatch = fields.subtotal !== '' && Number.isFinite(subtotal) && Math.abs(subtotal - feeSum) >= 1
+  // Fees and invoice amount are only comparable when everything is in one currency.
+  const sameCurrency = (gigs || []).every((g) => (g.currency || 'SEK') === fields.currency)
+  const mismatch =
+    sameCurrency && fields.subtotal !== '' && Number.isFinite(subtotal) && Math.abs(subtotal - feeSum) >= 1
 
   function set<K extends keyof Fields>(key: K, value: Fields[K]) {
     setFields((f) => ({ ...f, [key]: value }))
