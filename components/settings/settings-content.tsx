@@ -115,12 +115,35 @@ export default function SettingsPage() {
   const appleBilling = subscription?.payment_provider === 'apple'
   const { mutate: mutateCompany } = useCompany()
   const searchParams = useSearchParams()
-  const deletionDescription = loadError ? t('deleteAccountSettingsUnavailable') : companyId && !canEditCompany ? t('deleteAccountMemberNotice') : t(appleBilling ? 'deleteAccountAppleDesc' : 'deleteAccountDesc')
+  const deletionDescription = loadError
+    ? t('deleteAccountSettingsUnavailable')
+    : companyId && !canEditCompany
+      ? t('deleteAccountMemberNotice')
+      : t(appleBilling ? 'deleteAccountAppleDesc' : 'deleteAccountDesc')
   const countryConfig = getCountryConfig(settings?.country_code || 'SE')
 
   // Default to subscription tab if coming from Stripe checkout or upgrade link
   const defaultTab = searchParams.get('tab') || (searchParams.get('upgrade') ? 'subscription' : 'company')
   const [activeTab, setActiveTab] = useState(defaultTab)
+  // The API is kept for existing integrations but no longer offered: the tab is
+  // shown only to users who already have a key.
+  const [hasApiKeys, setHasApiKeys] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    supabase
+      .from('api_keys')
+      .select('id', { count: 'exact', head: true })
+      .then(({ count }) => {
+        if (cancelled) return
+        const has = (count ?? 0) > 0
+        setHasApiKeys(has)
+        if (!has) setActiveTab((tab) => (tab === 'api' ? 'company' : tab))
+      })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const settingsTabsRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const list = settingsTabsRef.current?.querySelector<HTMLElement>('[role=tablist]')
@@ -139,7 +162,8 @@ export default function SettingsPage() {
     typeof window !== 'undefined' && userId && calendarToken
       ? `${window.location.origin}/api/calendar/feed?user=${userId}&token=${calendarToken}`
       : ''
-  const localCalendar = typeof window !== 'undefined' && ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
+  const localCalendar =
+    typeof window !== 'undefined' && ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
   const calendarUrl = calendarBaseUrl
   const sharedCalendarUrl = calendarBaseUrl ? `${calendarBaseUrl}&scope=shared` : ''
 
@@ -177,80 +201,78 @@ export default function SettingsPage() {
       setSettings(null)
       setCanEditCompany(false)
       try {
+        // Get current user first
+        const {
+          data: { user },
+        } = await supabase.auth.getUser()
+        if (cancelled) return
+        if (!user) throw new Error('Authentication required')
+        setUserId(user.id)
 
-      // Get current user first
-      const {
-        data: { user },
-      } = await supabase.auth.getUser()
-      if (cancelled) return
-      if (!user) throw new Error('Authentication required')
-      setUserId(user.id)
-
-      // Load personal prefs from company_settings
-      const { data: personalSettings, error: psError } = await supabase
-        .from('company_settings')
-        .select('id, locale, calendar_token, instruments_text, timezone')
-        .eq('user_id', user.id)
-        .limit(1)
-        .single()
-
-      if (cancelled) return
-      if (psError || !personalSettings) throw psError || new Error('Preferences unavailable')
-
-      // Load company info from companies table
-      const { data: membership, error: membershipError } = await supabase
-        .from('company_members')
-        .select('company_id, full_name, role')
-        .eq('user_id', user.id)
-        .is('removed_at', null)
-        .single()
-      if (cancelled) return
-      if (membershipError || !membership) throw membershipError || new Error('Membership unavailable')
-      setFullName(membership.full_name || '')
-
-      if (membership) {
-        setCanEditCompany(membership.role === 'owner')
-        const { data: company, error: compError } = await supabase
-          .from('companies')
-          .select('*')
-          .eq('id', membership.company_id)
+        // Load personal prefs from company_settings
+        const { data: personalSettings, error: psError } = await supabase
+          .from('company_settings')
+          .select('id, locale, calendar_token, instruments_text, timezone')
+          .eq('user_id', user.id)
+          .limit(1)
           .single()
 
         if (cancelled) return
-        if (compError || !company) throw compError || new Error('Company unavailable')
-        if (company) {
-          // Merge company info + personal prefs into settings state
-          setSettings({
-            id: personalSettings.id,
-            company_name: company.company_name,
-            org_number: company.org_number,
-            address: company.address,
-            postal_code: company.postal_code || '',
-            city: company.city || '',
-            email: company.email,
-            phone: company.phone,
-            bank_account: company.bank_account,
-            bankgiro: company.bankgiro || '',
-            iban: company.iban || '',
-            bic: company.bic || '',
-            bank_address: company.bank_address || '',
-            logo_url: company.logo_url,
-            vat_registration_number: company.vat_registration_number,
-            late_payment_interest_text: company.late_payment_interest_text,
-            show_logo_on_invoice: company.show_logo_on_invoice,
-            our_reference: company.our_reference,
-            invoice_bcc_email: company.invoice_bcc_email,
-            base_currency: company.base_currency,
-            locale: personalSettings.locale || 'sv',
-            country_code: company.country_code,
-            calendar_token: personalSettings.calendar_token,
-            timezone: personalSettings.timezone || DEFAULT_TIMEZONE,
-          })
-          setCompanyId(membership.company_id)
-          initialBaseCurrencyRef.current = company.base_currency
-        }
-      }
+        if (psError || !personalSettings) throw psError || new Error('Preferences unavailable')
 
+        // Load company info from companies table
+        const { data: membership, error: membershipError } = await supabase
+          .from('company_members')
+          .select('company_id, full_name, role')
+          .eq('user_id', user.id)
+          .is('removed_at', null)
+          .single()
+        if (cancelled) return
+        if (membershipError || !membership) throw membershipError || new Error('Membership unavailable')
+        setFullName(membership.full_name || '')
+
+        if (membership) {
+          setCanEditCompany(membership.role === 'owner')
+          const { data: company, error: compError } = await supabase
+            .from('companies')
+            .select('*')
+            .eq('id', membership.company_id)
+            .single()
+
+          if (cancelled) return
+          if (compError || !company) throw compError || new Error('Company unavailable')
+          if (company) {
+            // Merge company info + personal prefs into settings state
+            setSettings({
+              id: personalSettings.id,
+              company_name: company.company_name,
+              org_number: company.org_number,
+              address: company.address,
+              postal_code: company.postal_code || '',
+              city: company.city || '',
+              email: company.email,
+              phone: company.phone,
+              bank_account: company.bank_account,
+              bankgiro: company.bankgiro || '',
+              iban: company.iban || '',
+              bic: company.bic || '',
+              bank_address: company.bank_address || '',
+              logo_url: company.logo_url,
+              vat_registration_number: company.vat_registration_number,
+              late_payment_interest_text: company.late_payment_interest_text,
+              show_logo_on_invoice: company.show_logo_on_invoice,
+              our_reference: company.our_reference,
+              invoice_bcc_email: company.invoice_bcc_email,
+              base_currency: company.base_currency,
+              locale: personalSettings.locale || 'sv',
+              country_code: company.country_code,
+              calendar_token: personalSettings.calendar_token,
+              timezone: personalSettings.timezone || DEFAULT_TIMEZONE,
+            })
+            setCompanyId(membership.company_id)
+            initialBaseCurrencyRef.current = company.base_currency
+          }
+        }
       } catch {
         if (!cancelled) setLoadError(true)
       } finally {
@@ -258,7 +280,9 @@ export default function SettingsPage() {
       }
     }
     void loadSettings()
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+    }
   }, [supabase, loadAttempt])
 
   async function savePersonalName() {
@@ -266,10 +290,17 @@ export default function SettingsPage() {
     setSavingName(true)
     try {
       const saved = await confirmedWrite(
-        () => supabase.from('company_members').update({ full_name: fullName || null })
-          .eq('company_id', companyId).eq('user_id', userId).is('removed_at', null)
-          .select('user_id').single(),
-        'user_id', userId,
+        () =>
+          supabase
+            .from('company_members')
+            .update({ full_name: fullName || null })
+            .eq('company_id', companyId)
+            .eq('user_id', userId)
+            .is('removed_at', null)
+            .select('user_id')
+            .single(),
+        'user_id',
+        userId,
       )
       if (!saved) throw new Error('Unconfirmed name save')
       toast.success(tToast('settingsSaved'))
@@ -412,130 +443,204 @@ export default function SettingsPage() {
     )
   }
 
-  const accountClosure = (<>
-          {/* Delete account */}
-          <Card className="border-destructive/50">
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-destructive">
-                <AlertTriangle className="h-5 w-5" />
-                {t('deleteAccountTitle')}
-              </CardTitle>
-              <CardDescription>{deletionDescription}</CardDescription>
-              {companyId && canEditCompany && <CardDescription>{t('deleteAccountOwnerNotice')}</CardDescription>}
-            </CardHeader>
-            <CardContent>
-              <Button variant="destructive" onClick={() => setDeleteDialogOpen(true)}>
-                {t('deleteAccountButton')}
-              </Button>
-            </CardContent>
-          </Card>
-
-          {/* Delete confirmation dialog */}
-          <AlertDialog
-            open={deleteDialogOpen}
-            onOpenChange={(open) => {
-              if (deletingRef.current) return
-              setDeleteDialogOpen(open)
-              if (!open) { setDeleteConfirmText(''); setAppleDeletionConfirmed(false); setNeedsPayerName(false); setPayerName('') }
-            }}
-          >
-            <AlertDialogContent className="amida-settings" style={{ width: 'calc(100vw - 32px)', maxWidth: '32rem', borderRadius: '0.75rem', maxHeight: '90dvh', overflowY: 'auto' }}>
-              <AlertDialogHeader>
-                <AlertDialogTitle>{t('deleteAccountTitle')}</AlertDialogTitle>
-                <AlertDialogDescription>{deletionDescription}</AlertDialogDescription>
-                {companyId && canEditCompany && <AlertDialogDescription>{t('deleteAccountOwnerNotice')}</AlertDialogDescription>}
-              </AlertDialogHeader>
-              {appleBilling && (
-                <div className="space-y-3 rounded-lg border p-3">
-                  <p className="text-sm text-muted-foreground">{t('deleteAccountAppleWarning')}</p>
-                  <a href="https://apps.apple.com/account/subscriptions/" target="_blank" rel="noopener noreferrer"
-                    className="inline-flex items-center underline underline-offset-4" style={{ minHeight: 44 }}>
-                    {t('deleteAccountAppleManage')}
-                  </a>
-                  <label className="flex items-start gap-3 text-sm" style={{ minHeight: 44, paddingBlock: 8 }}>
-                    <input type="checkbox" checked={appleDeletionConfirmed} disabled={deleting}
-                      onChange={event => setAppleDeletionConfirmed(event.target.checked)}
-                      style={{ width: 20, height: 20, flexShrink: 0, marginTop: 2 }} />
-                    <span>{t('deleteAccountAppleConfirm')}</span>
-                  </label>
-                </div>
-              )}
-              {needsPayerName && (
-                <div className="space-y-2">
-                  <Label htmlFor="reimbursement-name">{t('yourName')}</Label>
-                  <Input id="reimbursement-name" autoComplete="name" maxLength={150} value={payerName}
-                    disabled={deleting} onChange={(event) => setPayerName(event.target.value)} />
-                  <p className="text-sm text-muted-foreground">{t('deleteAccountPayerRequired')}</p>
-                </div>
-              )}
-              <div className="py-4">
-                <Label htmlFor="delete-confirm">{t('deleteAccountConfirm')}</Label>
-                <Input
-                  id="delete-confirm"
-                  style={{ minHeight: 44, fontSize: 16 }}
-                  disabled={deleting}
-                  className="mt-2"
-                  value={deleteConfirmText}
-                  onChange={(e) => setDeleteConfirmText(e.target.value)}
-                  placeholder="DELETE"
-                  autoComplete="off"
-                />
-              </div>
-              <AlertDialogFooter>
-                <AlertDialogCancel data-slot="button" disabled={deleting}>{tc('cancel')}</AlertDialogCancel>
-                <AlertDialogAction
-                  data-slot="button"
-                  disabled={deleteConfirmText !== 'DELETE' || (needsPayerName && !payerName.trim()) || deleting || subscriptionLoading || (appleBilling && !appleDeletionConfirmed)}
-                  className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                  onClick={async (e) => {
-                    e.preventDefault()
-                    if (deletingRef.current || deleteConfirmText !== 'DELETE' || subscriptionLoading || (appleBilling && !appleDeletionConfirmed)) return
-                    deletingRef.current = true
-                    setDeleting(true)
-                    try {
-                      const result = await requestAccountDeletion(userId, sessionStorage, appleBilling && appleDeletionConfirmed, payerName.trim())
-                      if (!result.confirmed) {
-                        if (result.reason === 'payer-name') {
-                          setNeedsPayerName(true)
-                          requestAnimationFrame(() => document.getElementById('reimbursement-name')?.focus())
-                          return
-                        }
-                        toast.error(t(result.reason === 'billing' ? 'deleteAccountBillingRequired' : result.reason === 'ownership' ? 'deleteAccountOwnershipRequired' : result.reason === 'shared-data' ? 'deleteAccountSharedDataRequired' : result.reason === 'in-progress' ? 'deleteAccountInProgress' : result.reason === 'incomplete' ? 'deleteAccountIncomplete' : 'deleteAccountError'))
-                        return
-                      }
-                      await supabase.auth.signOut()
-                      window.location.href = '/login'
-                    } catch {
-                      toast.error(t('deleteAccountError'))
-                    } finally {
-                      deletingRef.current = false
-                      setDeleting(false)
-                    }
-                  }}
-                >
-                  {deleting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                  {t('deleteAccountButton')}
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
-  </>)
-
-  if (loadError) return (
+  const accountClosure = (
     <>
-    <Card role="alert">
-      <CardContent className="space-y-3 pt-6">
-        <p>{t('loadError')}</p>
-        <Button variant="outline" onClick={() => setLoadAttempt(n => n + 1)}>{tc('retry')}</Button>
-      </CardContent>
-    </Card>
-    {userId && accountClosure}
+      {/* Delete account */}
+      <Card className="border-destructive/50">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-destructive">
+            <AlertTriangle className="h-5 w-5" />
+            {t('deleteAccountTitle')}
+          </CardTitle>
+          <CardDescription>{deletionDescription}</CardDescription>
+          {companyId && canEditCompany && <CardDescription>{t('deleteAccountOwnerNotice')}</CardDescription>}
+        </CardHeader>
+        <CardContent>
+          <Button variant="destructive" onClick={() => setDeleteDialogOpen(true)}>
+            {t('deleteAccountButton')}
+          </Button>
+        </CardContent>
+      </Card>
+
+      {/* Delete confirmation dialog */}
+      <AlertDialog
+        open={deleteDialogOpen}
+        onOpenChange={(open) => {
+          if (deletingRef.current) return
+          setDeleteDialogOpen(open)
+          if (!open) {
+            setDeleteConfirmText('')
+            setAppleDeletionConfirmed(false)
+            setNeedsPayerName(false)
+            setPayerName('')
+          }
+        }}
+      >
+        <AlertDialogContent
+          className="amida-settings"
+          style={{
+            width: 'calc(100vw - 32px)',
+            maxWidth: '32rem',
+            borderRadius: '0.75rem',
+            maxHeight: '90dvh',
+            overflowY: 'auto',
+          }}
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('deleteAccountTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>{deletionDescription}</AlertDialogDescription>
+            {companyId && canEditCompany && (
+              <AlertDialogDescription>{t('deleteAccountOwnerNotice')}</AlertDialogDescription>
+            )}
+          </AlertDialogHeader>
+          {appleBilling && (
+            <div className="space-y-3 rounded-lg border p-3">
+              <p className="text-sm text-muted-foreground">{t('deleteAccountAppleWarning')}</p>
+              <a
+                href="https://apps.apple.com/account/subscriptions/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center underline underline-offset-4"
+                style={{ minHeight: 44 }}
+              >
+                {t('deleteAccountAppleManage')}
+              </a>
+              <label className="flex items-start gap-3 text-sm" style={{ minHeight: 44, paddingBlock: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={appleDeletionConfirmed}
+                  disabled={deleting}
+                  onChange={(event) => setAppleDeletionConfirmed(event.target.checked)}
+                  style={{ width: 20, height: 20, flexShrink: 0, marginTop: 2 }}
+                />
+                <span>{t('deleteAccountAppleConfirm')}</span>
+              </label>
+            </div>
+          )}
+          {needsPayerName && (
+            <div className="space-y-2">
+              <Label htmlFor="reimbursement-name">{t('yourName')}</Label>
+              <Input
+                id="reimbursement-name"
+                autoComplete="name"
+                maxLength={150}
+                value={payerName}
+                disabled={deleting}
+                onChange={(event) => setPayerName(event.target.value)}
+              />
+              <p className="text-sm text-muted-foreground">{t('deleteAccountPayerRequired')}</p>
+            </div>
+          )}
+          <div className="py-4">
+            <Label htmlFor="delete-confirm">{t('deleteAccountConfirm')}</Label>
+            <Input
+              id="delete-confirm"
+              style={{ minHeight: 44, fontSize: 16 }}
+              disabled={deleting}
+              className="mt-2"
+              value={deleteConfirmText}
+              onChange={(e) => setDeleteConfirmText(e.target.value)}
+              placeholder="DELETE"
+              autoComplete="off"
+            />
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-slot="button" disabled={deleting}>
+              {tc('cancel')}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              data-slot="button"
+              disabled={
+                deleteConfirmText !== 'DELETE' ||
+                (needsPayerName && !payerName.trim()) ||
+                deleting ||
+                subscriptionLoading ||
+                (appleBilling && !appleDeletionConfirmed)
+              }
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={async (e) => {
+                e.preventDefault()
+                if (
+                  deletingRef.current ||
+                  deleteConfirmText !== 'DELETE' ||
+                  subscriptionLoading ||
+                  (appleBilling && !appleDeletionConfirmed)
+                )
+                  return
+                deletingRef.current = true
+                setDeleting(true)
+                try {
+                  const result = await requestAccountDeletion(
+                    userId,
+                    sessionStorage,
+                    appleBilling && appleDeletionConfirmed,
+                    payerName.trim(),
+                  )
+                  if (!result.confirmed) {
+                    if (result.reason === 'payer-name') {
+                      setNeedsPayerName(true)
+                      requestAnimationFrame(() => document.getElementById('reimbursement-name')?.focus())
+                      return
+                    }
+                    toast.error(
+                      t(
+                        result.reason === 'billing'
+                          ? 'deleteAccountBillingRequired'
+                          : result.reason === 'ownership'
+                            ? 'deleteAccountOwnershipRequired'
+                            : result.reason === 'shared-data'
+                              ? 'deleteAccountSharedDataRequired'
+                              : result.reason === 'in-progress'
+                                ? 'deleteAccountInProgress'
+                                : result.reason === 'incomplete'
+                                  ? 'deleteAccountIncomplete'
+                                  : 'deleteAccountError',
+                      ),
+                    )
+                    return
+                  }
+                  await supabase.auth.signOut()
+                  window.location.href = '/login'
+                } catch {
+                  toast.error(t('deleteAccountError'))
+                } finally {
+                  deletingRef.current = false
+                  setDeleting(false)
+                }
+              }}
+            >
+              {deleting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {t('deleteAccountButton')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   )
 
+  if (loadError)
+    return (
+      <>
+        <Card role="alert">
+          <CardContent className="space-y-3 pt-6">
+            <p>{t('loadError')}</p>
+            <Button variant="outline" onClick={() => setLoadAttempt((n) => n + 1)}>
+              {tc('retry')}
+            </Button>
+          </CardContent>
+        </Card>
+        {userId && accountClosure}
+      </>
+    )
+
   return (
     <PageTransition>
-      <Tabs ref={settingsTabsRef} value={activeTab} onValueChange={setActiveTab} className="amida-settings space-y-6 [&_input]:min-h-[44px] [&_[data-slot=select-trigger]]:min-h-[44px] md:[&_input]:min-h-9 md:[&_[data-slot=select-trigger]]:min-h-9">
+      <Tabs
+        ref={settingsTabsRef}
+        value={activeTab}
+        onValueChange={setActiveTab}
+        className="amida-settings space-y-6 [&_input]:min-h-[44px] [&_[data-slot=select-trigger]]:min-h-[44px] md:[&_input]:min-h-9 md:[&_[data-slot=select-trigger]]:min-h-9"
+      >
         <TabsList className="w-full overflow-x-auto justify-start">
           <TabsTrigger value="company" className="gap-2" title={t('tabCompany')}>
             <Building2 className="h-4 w-4 shrink-0" />
@@ -549,10 +654,12 @@ export default function SettingsPage() {
             <Users className="h-4 w-4 shrink-0" />
             <span>{t('tabTeam')}</span>
           </TabsTrigger>
-          <TabsTrigger value="api" className="gap-2" title="API">
-            <Key className="h-4 w-4 shrink-0" />
-            <span>API</span>
-          </TabsTrigger>
+          {hasApiKeys && (
+            <TabsTrigger value="api" className="gap-2" title="API">
+              <Key className="h-4 w-4 shrink-0" />
+              <span>API</span>
+            </TabsTrigger>
+          )}
           <TabsTrigger value="subscription" className="gap-2" title={t('tabSubscription')}>
             <Crown className="h-4 w-4 shrink-0" />
             <span>{t('tabSubscription')}</span>
@@ -571,103 +678,103 @@ export default function SettingsPage() {
               <CardDescription>{t('personalSettingsDesc')}</CardDescription>
             </CardHeader>
             <CardContent className="grid gap-4 md:grid-cols-3">
-                <div className="space-y-2">
-                  <Label htmlFor="full_name">{t('yourName')}</Label>
-                  <Input
-                    id="full_name"
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder={t('yourNamePlaceholder')}
-                  />
-                  <p className="text-xs text-muted-foreground">{t('yourNameHint')}</p>
-                  <Button variant="outline" onClick={savePersonalName} disabled={savingName || saving}>
-                    {savingName && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                    {t('saveName')}
-                  </Button>
-                </div>
+              <div className="space-y-2">
+                <Label htmlFor="full_name">{t('yourName')}</Label>
+                <Input
+                  id="full_name"
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder={t('yourNamePlaceholder')}
+                />
+                <p className="text-xs text-muted-foreground">{t('yourNameHint')}</p>
+                <Button variant="outline" onClick={savePersonalName} disabled={savingName || saving}>
+                  {savingName && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                  {t('saveName')}
+                </Button>
+              </div>
 
-                <div className="space-y-2">
-                  <Label htmlFor="locale">{t('language')}</Label>
-                  <Select
-                    value={settings?.locale || 'sv'}
-                    disabled={savingPreference || saving}
-                    onValueChange={async (value) => {
-                      if (!settings?.id || savingPreference) return
-                      setSavingPreference(true)
-                      const saved = await confirmedWrite(
-                        () =>
-                          supabase
-                            .from('company_settings')
-                            .update({ locale: value })
-                            .eq('id', settings.id)
-                            .select('id')
-                            .single(),
-                        'id',
-                        settings.id,
-                      )
-                      setSavingPreference(false)
-                      if (!saved) {
-                        toast.error(tToast('settingsSaveUnconfirmed'))
-                        return
-                      }
-                      setSettings((s) => (s ? { ...s, locale: value } : null))
-                      document.cookie = `NEXT_LOCALE=${value};path=/;max-age=${60 * 60 * 24 * 365}`
-                      window.location.reload()
-                    }}
-                  >
-                    <SelectTrigger id="locale" className="w-full">
-                      <Globe className="h-4 w-4 mr-2" />
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="sv">Svenska</SelectItem>
-                      <SelectItem value="en">English</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">{t('languageHint')}</p>
-                </div>
+              <div className="space-y-2">
+                <Label htmlFor="locale">{t('language')}</Label>
+                <Select
+                  value={settings?.locale || 'sv'}
+                  disabled={savingPreference || saving}
+                  onValueChange={async (value) => {
+                    if (!settings?.id || savingPreference) return
+                    setSavingPreference(true)
+                    const saved = await confirmedWrite(
+                      () =>
+                        supabase
+                          .from('company_settings')
+                          .update({ locale: value })
+                          .eq('id', settings.id)
+                          .select('id')
+                          .single(),
+                      'id',
+                      settings.id,
+                    )
+                    setSavingPreference(false)
+                    if (!saved) {
+                      toast.error(tToast('settingsSaveUnconfirmed'))
+                      return
+                    }
+                    setSettings((s) => (s ? { ...s, locale: value } : null))
+                    document.cookie = `NEXT_LOCALE=${value};path=/;max-age=${60 * 60 * 24 * 365}`
+                    window.location.reload()
+                  }}
+                >
+                  <SelectTrigger id="locale" className="w-full">
+                    <Globe className="h-4 w-4 mr-2" />
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="sv">Svenska</SelectItem>
+                    <SelectItem value="en">English</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">{t('languageHint')}</p>
+              </div>
 
-                <div className="space-y-2">
-                  <Label htmlFor="timezone">{t('timezone')}</Label>
-                  <Select
-                    value={settings?.timezone || DEFAULT_TIMEZONE}
-                    disabled={savingPreference || saving}
-                    onValueChange={async (value) => {
-                      if (!settings?.id || savingPreference) return
-                      setSavingPreference(true)
-                      const saved = await confirmedWrite(
-                        () =>
-                          supabase
-                            .from('company_settings')
-                            .update({ timezone: value })
-                            .eq('id', settings.id)
-                            .select('id')
-                            .single(),
-                        'id',
-                        settings.id,
-                      )
-                      setSavingPreference(false)
-                      if (!saved) {
-                        toast.error(tToast('settingsSaveUnconfirmed'))
-                        return
-                      }
-                      setSettings((s) => (s ? { ...s, timezone: value } : null))
-                      toast.success(tToast('settingsSaved'))
-                    }}
-                  >
-                    <SelectTrigger id="timezone" className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {TIMEZONE_OPTIONS.map((tz) => (
-                        <SelectItem key={tz.value} value={tz.value}>
-                          {tz.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">{t('timezoneHint')}</p>
-                </div>
+              <div className="space-y-2">
+                <Label htmlFor="timezone">{t('timezone')}</Label>
+                <Select
+                  value={settings?.timezone || DEFAULT_TIMEZONE}
+                  disabled={savingPreference || saving}
+                  onValueChange={async (value) => {
+                    if (!settings?.id || savingPreference) return
+                    setSavingPreference(true)
+                    const saved = await confirmedWrite(
+                      () =>
+                        supabase
+                          .from('company_settings')
+                          .update({ timezone: value })
+                          .eq('id', settings.id)
+                          .select('id')
+                          .single(),
+                      'id',
+                      settings.id,
+                    )
+                    setSavingPreference(false)
+                    if (!saved) {
+                      toast.error(tToast('settingsSaveUnconfirmed'))
+                      return
+                    }
+                    setSettings((s) => (s ? { ...s, timezone: value } : null))
+                    toast.success(tToast('settingsSaved'))
+                  }}
+                >
+                  <SelectTrigger id="timezone" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {TIMEZONE_OPTIONS.map((tz) => (
+                      <SelectItem key={tz.value} value={tz.value}>
+                        {tz.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">{t('timezoneHint')}</p>
+              </div>
             </CardContent>
           </Card>
           <div className="grid gap-6 md:grid-cols-2">
@@ -831,7 +938,9 @@ export default function SettingsPage() {
                       id="bank_account"
                       value={settings?.bank_account || ''}
                       onChange={(e) => setSettings((s) => (s ? { ...s, bank_account: e.target.value } : null))}
-                      placeholder={settings?.country_code === 'SE' ? t('swedishBankAccountExample') : countryConfig.bankPlaceholder}
+                      placeholder={
+                        settings?.country_code === 'SE' ? t('swedishBankAccountExample') : countryConfig.bankPlaceholder
+                      }
                     />
                   </div>
                 </div>
@@ -942,7 +1051,6 @@ export default function SettingsPage() {
                   </Select>
                   <p className="text-xs text-muted-foreground">{t('baseCurrencyHint')}</p>
                 </div>
-
               </CardContent>
             </Card>
 
@@ -951,7 +1059,12 @@ export default function SettingsPage() {
 
           {/* Save button */}
           <div className="flex justify-end border-t pt-4">
-            <Button className="w-full sm:w-auto" onClick={handleSave} disabled={saving || savingPreference || savingName} size="lg">
+            <Button
+              className="w-full sm:w-auto"
+              onClick={handleSave}
+              disabled={saving || savingPreference || savingName}
+              size="lg"
+            >
               {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
               {canEditCompany ? tc('saveSettings') : t('savePersonalSettings')}
             </Button>
@@ -975,35 +1088,52 @@ export default function SettingsPage() {
                   <p className="text-xs mt-1">{t('localDevWarning')}</p>
                 </div>
               )}
-                <div className="space-y-4">
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <Label htmlFor="personal-calendar-url">{isTeam ? t('personalCalendar') : t('subscriptionUrl')}</Label>
+                  {isTeam && <p className="text-xs text-muted-foreground">{t('personalCalendarDesc')}</p>}
+                  <div className="flex gap-2">
+                    <Input id="personal-calendar-url" value={calendarUrl} readOnly className="font-mono text-sm" />
+                    <Button
+                      variant="outline"
+                      onClick={copyCalendarUrl}
+                      disabled={!calendarUrl}
+                      aria-label={t('copyPersonalCalendar')}
+                      className="shrink-0"
+                    >
+                      {calendarCopied ? <Check className="h-4 w-4 text-green-600" /> : <Copy className="h-4 w-4" />}
+                    </Button>
+                  </div>
+                </div>
+
+                {isTeam && (
                   <div className="space-y-2">
-                    <Label htmlFor="personal-calendar-url">{isTeam ? t('personalCalendar') : t('subscriptionUrl')}</Label>
-                    {isTeam && <p className="text-xs text-muted-foreground">{t('personalCalendarDesc')}</p>}
+                    <Label htmlFor="shared-calendar-url">{t('sharedCalendar')}</Label>
+                    <p className="text-xs text-muted-foreground">{t('sharedCalendarDesc')}</p>
                     <div className="flex gap-2">
-                      <Input id="personal-calendar-url" value={calendarUrl} readOnly className="font-mono text-sm" />
-                      <Button variant="outline" onClick={copyCalendarUrl} disabled={!calendarUrl} aria-label={t('copyPersonalCalendar')} className="shrink-0">
-                        {calendarCopied ? <Check className="h-4 w-4 text-green-600" /> : <Copy className="h-4 w-4" />}
+                      <Input
+                        id="shared-calendar-url"
+                        value={sharedCalendarUrl}
+                        readOnly
+                        className="font-mono text-sm"
+                      />
+                      <Button
+                        variant="outline"
+                        onClick={copySharedCalendarUrl}
+                        disabled={!sharedCalendarUrl}
+                        aria-label={t('copySharedCalendar')}
+                        className="shrink-0"
+                      >
+                        {sharedCalendarCopied ? (
+                          <Check className="h-4 w-4 text-green-600" />
+                        ) : (
+                          <Copy className="h-4 w-4" />
+                        )}
                       </Button>
                     </div>
                   </div>
-
-                  {isTeam && (
-                    <div className="space-y-2">
-                      <Label htmlFor="shared-calendar-url">{t('sharedCalendar')}</Label>
-                      <p className="text-xs text-muted-foreground">{t('sharedCalendarDesc')}</p>
-                      <div className="flex gap-2">
-                        <Input id="shared-calendar-url" value={sharedCalendarUrl} readOnly className="font-mono text-sm" />
-                        <Button variant="outline" onClick={copySharedCalendarUrl} disabled={!sharedCalendarUrl} aria-label={t('copySharedCalendar')} className="shrink-0">
-                          {sharedCalendarCopied ? (
-                            <Check className="h-4 w-4 text-green-600" />
-                          ) : (
-                            <Copy className="h-4 w-4" />
-                          )}
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                )}
+              </div>
 
               <div className="grid md:grid-cols-2 gap-4 pt-2">
                 <div className="p-4 rounded-lg bg-muted/50 space-y-2">
@@ -1047,9 +1177,11 @@ export default function SettingsPage() {
         </TabsContent>
 
         {/* API Tab */}
-        <TabsContent value="api">
-          <ApiKeysSettings />
-        </TabsContent>
+        {hasApiKeys && (
+          <TabsContent value="api">
+            <ApiKeysSettings />
+          </TabsContent>
+        )}
 
         {/* Subscription Tab */}
         <TabsContent value="subscription">
@@ -1104,7 +1236,8 @@ export default function SettingsPage() {
                     setChangingPassword(true)
                     try {
                       const { data, error } = await supabase.auth.updateUser({ password: newPassword })
-                      if (error || !data.user || data.user.id !== userId) throw error || new Error('Unconfirmed password update')
+                      if (error || !data.user || data.user.id !== userId)
+                        throw error || new Error('Unconfirmed password update')
                       toast.success(tToast('passwordChanged'))
                       setNewPassword('')
                       setConfirmPassword('')
@@ -1121,7 +1254,6 @@ export default function SettingsPage() {
               </div>
             </CardContent>
           </Card>
-
 
           {/* Feedback */}
           <Card>
