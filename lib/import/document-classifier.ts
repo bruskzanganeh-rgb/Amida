@@ -417,7 +417,11 @@ function parseAIResponse(message: Anthropic.Message): ClassifiedDocument {
       const total = Number(parsed.data.total ?? parsed.data.amount ?? 0) || 0
       const vatRate = parsed.data.vatRate != null ? Number(parsed.data.vatRate) : 25
 
-      if (parsed.data.subtotal && parsed.data.vatAmount) {
+      if (total < 0) {
+        throw new Error('This document contains a credit or refund. Automatic import does not support negative totals; review it manually. Nothing was imported.')
+      }
+
+      if (parsed.data.subtotal != null && parsed.data.vatAmount != null) {
         parsed.data.subtotal = Number(parsed.data.subtotal) || 0
         parsed.data.vatAmount = Number(parsed.data.vatAmount) || 0
         parsed.data.total = total
@@ -451,7 +455,7 @@ function parseAIResponse(message: Anthropic.Message): ClassifiedDocument {
       parsed.data.invoiceDate = normalizeDate(parsed.data.invoiceDate)
       parsed.data.dueDate = normalizeDate(parsed.data.dueDate)
       parsed.data.subtotal = Number(parsed.data.subtotal) || 0
-      parsed.data.vatRate = Number(parsed.data.vatRate) || 25
+      parsed.data.vatRate = parsed.data.vatRate != null ? Number(parsed.data.vatRate) : 25
       parsed.data.vatAmount = Number(parsed.data.vatAmount) || 0
       parsed.data.total = Number(parsed.data.total) || 0
     }

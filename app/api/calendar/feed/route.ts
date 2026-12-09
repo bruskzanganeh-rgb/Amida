@@ -78,11 +78,15 @@ export async function GET(request: NextRequest) {
     }
 
     // Verify token and get locale + timezone
-    const { data: settings } = await supabase
+    const { data: settings, error: settingsError } = await supabase
       .from('company_settings')
       .select('calendar_token, locale, timezone')
       .eq('user_id', userId)
       .single()
+
+    if (settingsError && settingsError.code !== 'PGRST116') {
+      return NextResponse.json({ error: 'Calendar temporarily unavailable' }, { status: 503 })
+    }
 
     if (!settings || settings.calendar_token !== token) {
       return NextResponse.json({ error: 'Invalid token' }, { status: 403 })
@@ -93,11 +97,23 @@ export async function GET(request: NextRequest) {
     const labels = getLabels(locale)
 
     // Get company membership
-    const { data: membership } = await supabase
+    const { data: membership, error: membershipError } = await supabase
       .from('company_members')
       .select('company_id')
       .eq('user_id', userId)
-      .single()
+      .is('removed_at', null)
+      .maybeSingle()
+
+    if (membershipError) return NextResponse.json({ error: 'Calendar temporarily unavailable' }, { status: 503 })
+    if (!membership) return NextResponse.json({ error: 'Active membership required' }, { status: 403 })
+
+    let sharedEnabled = false
+    if (scope === 'shared') {
+      const { data: company, error: companyError } = await supabase
+        .from('companies').select('gig_visibility').eq('id', membership.company_id).single()
+      if (companyError || !company) return NextResponse.json({ error: 'Calendar temporarily unavailable' }, { status: 503 })
+      sharedEnabled = company.gig_visibility === 'shared'
+    }
 
     let gigQuery = supabase
       .from('gigs')
@@ -121,12 +137,12 @@ export async function GET(request: NextRequest) {
       .neq('status', 'cancelled')
       .order('date', { ascending: true })
 
-    if (scope === 'shared' && membership) {
+    if (scope === 'shared' && sharedEnabled) {
       // Show all company gigs
       gigQuery = gigQuery.eq('company_id', membership.company_id)
     } else {
       // Show only this user's gigs
-      gigQuery = gigQuery.eq('user_id', userId)
+      gigQuery = gigQuery.eq('user_id', userId).eq('company_id', membership.company_id)
     }
 
     const { data: gigs, error } = await gigQuery

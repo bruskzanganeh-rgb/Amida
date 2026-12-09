@@ -125,13 +125,13 @@ export function EditClientDialog({ client, open, onOpenChange, onSuccess }: Edit
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-[500px] max-h-[90vh] flex flex-col">
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="flex flex-col overflow-hidden">
+          <form onSubmit={form.handleSubmit(onSubmit)} className="flex min-h-0 min-w-0 flex-col overflow-hidden">
             <DialogHeader>
               <DialogTitle>{t('editClient')}</DialogTitle>
               <DialogDescription>{t('updateInfoFor', { name: client?.name ?? '' })}</DialogDescription>
             </DialogHeader>
 
-            <div className="overflow-y-auto flex-1 -mx-6 px-6">
+            <div className="overflow-y-auto flex-1 min-h-0 min-w-0 px-1">
               <div className="grid gap-4 py-4">
                 <FormField
                   control={form.control}

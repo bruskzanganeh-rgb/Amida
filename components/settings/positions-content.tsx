@@ -1,9 +1,12 @@
 'use client'
 
+import styles from './register-table.module.css'
 import { useState, useEffect } from 'react'
 import { useTranslations } from 'next-intl'
 import useSWR from 'swr'
 import { createClient } from '@/lib/supabase/client'
+import { confirmedWrite } from '@/lib/confirmed-write'
+import { useCompany } from '@/lib/hooks/use-company'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -24,6 +27,7 @@ type Position = {
 
 export default function PositionsPage() {
   const tc = useTranslations('common')
+  const tDiscard = useTranslations('gigTypes')
   const tPositions = useTranslations('positions')
 
   const [showCreateDialog, setShowCreateDialog] = useState(false)
@@ -35,18 +39,36 @@ export default function PositionsPage() {
   }, [])
   const [newPositionName, setNewPositionName] = useState('')
   const [saving, setSaving] = useState(false)
+  const [reordering, setReordering] = useState(false)
   const [editingPosition, setEditingPosition] = useState<Position | null>(null)
   const [editName, setEditName] = useState('')
+  const [discardForm, setDiscardForm] = useState<'create' | 'edit' | null>(null)
+  const dirtyCreate = showCreateDialog && newPositionName !== ''
+  const dirtyEdit = !!editingPosition && editName !== editingPosition.name
+  function requestClose(kind: 'create' | 'edit') {
+    if (saving) return
+    if (kind === 'create' ? dirtyCreate : dirtyEdit) { setDiscardForm(kind); return }
+    if (kind === 'create') setShowCreateDialog(false)
+    else setEditingPosition(null)
+  }
+  useEffect(() => {
+    if (!dirtyCreate && !dirtyEdit) return
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [dirtyCreate, dirtyEdit])
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const [positionToDelete, setPositionToDelete] = useState<string | null>(null)
   const supabase = createClient()
+  const { userId, companyId } = useCompany()
 
   const {
     data: positions = [],
     isLoading: loading,
+    error: loadError,
     mutate,
   } = useSWR<Position[]>(
-    'positions',
+    userId && companyId ? ['positions', userId, companyId] : null,
     async () => {
       const { data, error } = await supabase.from('positions').select('*').order('sort_order')
       if (error) throw error
@@ -56,15 +78,14 @@ export default function PositionsPage() {
   )
 
   async function handleCreate() {
-    if (!newPositionName.trim()) return
+    if (saving || !newPositionName.trim()) return
 
     setSaving(true)
     const maxOrder = positions.length > 0 ? Math.max(...positions.map((p) => p.sort_order)) + 1 : 1
 
-    const { error } = await supabase.from('positions').insert([{ name: newPositionName.trim(), sort_order: maxOrder }])
+    const saved = await confirmedWrite(() => supabase.from('positions').insert([{ name: newPositionName.trim(), sort_order: maxOrder }]).select('name').single(), 'name', newPositionName.trim())
 
-    if (error) {
-      console.error('Error creating position:', error)
+    if (!saved) {
       toast.error(tPositions('createError'))
     } else {
       toast.success(tPositions('createSuccess'))
@@ -81,10 +102,9 @@ export default function PositionsPage() {
   }
 
   async function handleDelete(id: string) {
-    const { error } = await supabase.from('positions').delete().eq('id', id)
+    const saved = await confirmedWrite(() => supabase.from('positions').delete().eq('id', id).select('id').single(), 'id', id)
 
-    if (error) {
-      console.error('Error deleting position:', error)
+    if (!saved) {
       toast.error(tPositions('deleteError'))
     } else {
       mutate()
@@ -97,13 +117,12 @@ export default function PositionsPage() {
   }
 
   async function handleEdit() {
-    if (!editingPosition || !editName.trim()) return
+    if (saving || !editingPosition || !editName.trim()) return
 
     setSaving(true)
-    const { error } = await supabase.from('positions').update({ name: editName.trim() }).eq('id', editingPosition.id)
+    const saved = await confirmedWrite(() => supabase.from('positions').update({ name: editName.trim() }).eq('id', editingPosition.id).select('id').single(), 'id', editingPosition.id)
 
-    if (error) {
-      console.error('Error updating position:', error)
+    if (!saved) {
       toast.error(tPositions('updateError'))
     } else {
       toast.success(tPositions('updateSuccess'))
@@ -116,26 +135,22 @@ export default function PositionsPage() {
 
   async function movePosition(index: number, direction: 'up' | 'down') {
     const newIndex = direction === 'up' ? index - 1 : index + 1
-    if (newIndex < 0 || newIndex >= positions.length) return
+    if (reordering || newIndex < 0 || newIndex >= positions.length) return
 
     const updatedPositions = [...positions]
     const [moved] = updatedPositions.splice(index, 1)
     updatedPositions.splice(newIndex, 0, moved)
 
-    // Update sort_order for all affected positions
-    const updates = updatedPositions.map((p, i) => ({
-      id: p.id,
-      sort_order: i + 1,
-    }))
-
-    let failed = false
-    for (const update of updates) {
-      const { error } = await supabase.from('positions').update({ sort_order: update.sort_order }).eq('id', update.id)
-      if (error) failed = true
+    setReordering(true)
+    try {
+      const { data, error } = await supabase.rpc('reorder_positions', { p_ids: updatedPositions.map(p => p.id) })
+      if (error || data !== updatedPositions.length) throw new Error('Role order not confirmed')
+    } catch {
+      toast.error(tPositions('updateError'))
+    } finally {
+      await mutate().catch(() => undefined)
+      setReordering(false)
     }
-
-    if (failed) toast.error(tPositions('updateError'))
-    mutate()
   }
 
   return (
@@ -148,12 +163,14 @@ export default function PositionsPage() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? (
+          {loadError ? (
+            <div role="alert" className="space-y-2 py-4"><p>{tPositions('loadError')}</p><Button variant="outline" onClick={() => mutate()}>{tc('retry')}</Button></div>
+          ) : loading || !userId || !companyId ? (
             <div className="text-center py-8 text-muted-foreground">{tc('loading')}</div>
           ) : positions.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground">{tPositions('noPositions')}</div>
           ) : (
-            <Table>
+            <Table className={styles.registerTable} data-register="roles">
               <TableHeader>
                 <TableRow>
                   <TableHead className="w-12">{tPositions('order')}</TableHead>
@@ -164,16 +181,17 @@ export default function PositionsPage() {
               <TableBody>
                 {positions.map((position, index) => (
                   <TableRow key={position.id}>
-                    <TableCell>
+                    <TableCell data-field="order">
                       <Badge variant="outline">{position.sort_order}</Badge>
                     </TableCell>
-                    <TableCell className="font-medium">{position.name}</TableCell>
-                    <TableCell className="text-right">
+                    <TableCell data-field="name" className="font-medium">{position.name}</TableCell>
+                    <TableCell data-field="actions" className="text-right">
                       <div className="flex items-center justify-end gap-1">
                         <Button
                           variant="ghost"
                           size="sm"
-                          disabled={index === 0}
+                          disabled={reordering || index === 0}
+                          aria-label={tPositions('moveUp')}
                           onClick={() => movePosition(index, 'up')}
                         >
                           <ArrowUp className="h-4 w-4" />
@@ -181,15 +199,16 @@ export default function PositionsPage() {
                         <Button
                           variant="ghost"
                           size="sm"
-                          disabled={index === positions.length - 1}
+                          disabled={reordering || index === positions.length - 1}
+                          aria-label={tPositions('moveDown')}
                           onClick={() => movePosition(index, 'down')}
                         >
                           <ArrowDown className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="sm" onClick={() => openEditDialog(position)}>
+                        <Button variant="ghost" size="sm" aria-label={tc('edit')} onClick={() => openEditDialog(position)}>
                           <Pencil className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="sm" onClick={() => confirmDelete(position.id)}>
+                        <Button variant="ghost" size="sm" aria-label={tc('delete')} onClick={() => confirmDelete(position.id)}>
                           <Trash2 className="h-4 w-4 text-destructive" />
                         </Button>
                       </div>
@@ -202,8 +221,8 @@ export default function PositionsPage() {
         </CardContent>
       </Card>
 
-      <Dialog open={showCreateDialog} onOpenChange={setShowCreateDialog}>
-        <DialogContent>
+      <Dialog open={showCreateDialog} onOpenChange={open => open ? setShowCreateDialog(true) : requestClose('create')}>
+        <DialogContent className="[&_input]:min-h-[44px] [&_button]:min-h-[44px] sm:[&_input]:min-h-8 sm:[&_button]:min-h-8">
           <DialogHeader>
             <DialogTitle>{tPositions('newPosition')}</DialogTitle>
           </DialogHeader>
@@ -220,7 +239,7 @@ export default function PositionsPage() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowCreateDialog(false)}>
+            <Button variant="outline" onClick={() => requestClose('create')}>
               {tc('cancel')}
             </Button>
             <Button onClick={handleCreate} disabled={saving || !newPositionName.trim()}>
@@ -230,8 +249,8 @@ export default function PositionsPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={!!editingPosition} onOpenChange={(open) => !open && setEditingPosition(null)}>
-        <DialogContent>
+      <Dialog open={!!editingPosition} onOpenChange={open => !open && requestClose('edit')}>
+        <DialogContent className="[&_input]:min-h-[44px] [&_button]:min-h-[44px] sm:[&_input]:min-h-8 sm:[&_button]:min-h-8">
           <DialogHeader>
             <DialogTitle>{tPositions('editPosition')}</DialogTitle>
           </DialogHeader>
@@ -248,7 +267,7 @@ export default function PositionsPage() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setEditingPosition(null)}>
+            <Button variant="outline" onClick={() => requestClose('edit')}>
               {tc('cancel')}
             </Button>
             <Button onClick={handleEdit} disabled={saving || !editName.trim()}>
@@ -258,6 +277,11 @@ export default function PositionsPage() {
         </DialogContent>
       </Dialog>
 
+      <ConfirmDialog open={discardForm !== null} onOpenChange={open => !open && setDiscardForm(null)} title={tDiscard('discardTitle')} description={tDiscard('discardDescription')} confirmLabel={tDiscard('discardChanges')} cancelLabel={tDiscard('keepEditing')} onConfirm={() => {
+        if (discardForm === 'create') { setNewPositionName(''); setShowCreateDialog(false) }
+        else { setEditName(''); setEditingPosition(null) }
+        setDiscardForm(null)
+      }} />
       <ConfirmDialog
         open={deleteConfirmOpen}
         onOpenChange={(open) => {

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
+import { useReducedMotion } from 'framer-motion'
 import { useCompany } from '@/lib/hooks/use-company'
 import { useGigFilter } from '@/lib/hooks/use-gig-filter'
 import useSWR from 'swr'
@@ -53,6 +54,7 @@ import { useFormatLocale } from '@/lib/hooks/use-format-locale'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts'
 import { toast } from 'sonner'
 import { downloadFile } from '@/lib/download'
+import { expenseTotals } from '@/lib/currency/expense-totals'
 import { PageTransition } from '@/components/ui/page-transition'
 import { ScrollIndicator } from '@/components/ui/scroll-indicator'
 
@@ -65,7 +67,8 @@ type Expense = {
   amount_base: number | null
   category: string | null
   notes: string | null
-  user_id: string
+  user_id: string | null
+  reimbursement_payer_name: string | null
   attachment_url: string | null
   is_private: boolean | null
   sent_to_accountant_at: string | null
@@ -88,6 +91,7 @@ type Gig = {
 }
 
 export default function ExpensesTab() {
+  const reducedMotion = useReducedMotion()
   const t = useTranslations('expense')
   const tc = useTranslations('common')
   const tt = useTranslations('toast')
@@ -101,6 +105,7 @@ export default function ExpensesTab() {
   const [currentUserId, setCurrentUserId] = useState<string>('')
 
   const [searchQuery, setSearchQuery] = useState('')
+  const [chartCurrency, setChartCurrency] = useState<string | null>(null)
   const [yearFilter, setYearFilter] = useState<string>('all')
   const [categoryFilter, setCategoryFilter] = useState<string>('all')
   const [supplierFilter, setSupplierFilter] = useState<string>('all')
@@ -141,7 +146,8 @@ export default function ExpensesTab() {
     if (shouldFilter && memberFilter !== 'all') setMemberFilter('all')
   }, [shouldFilter, memberFilter])
 
-  function getMemberLabel(userId: string): string {
+  function getMemberLabel(userId: string | null): string {
+    if (!userId) return tTeam('formerMember')
     if (userId === currentUserId) return tTeam('me')
     const member = allMembers.find((m) => m.user_id === userId)
     if (member?.full_name) return member.full_name.split(' ')[0]
@@ -264,16 +270,21 @@ export default function ExpensesTab() {
 
   async function markSelectedSentToAccountant(sent: boolean) {
     if (selectedIds.size === 0) return
-    const { error } = await supabase
-      .from('expenses')
-      .update({ sent_to_accountant_at: sent ? new Date().toISOString() : null })
-      .in('id', Array.from(selectedIds))
-    if (error) {
-      toast.error(tt('genericError'))
-    } else {
+    const requestedIds = Array.from(selectedIds)
+    try {
+      const { data, error } = await supabase
+        .from('expenses')
+        .update({ sent_to_accountant_at: sent ? new Date().toISOString() : null })
+        .in('id', requestedIds).select('id')
+      const confirmedIds = new Set((data || []).map(row => row.id))
+      if (error || requestedIds.some(id => !confirmedIds.has(id))) throw new Error('Incomplete expense update')
       toast.success(sent ? tt('markedSentToAccountant') : tt('unmarkedSentToAccountant'))
       clearSelection()
-      mutateExpenses()
+    } catch {
+      toast.error(tt('bulkUpdateUnconfirmed'))
+    } finally {
+      // A partial or lost response may follow a committed write.
+      void mutateExpenses()
     }
   }
 
@@ -358,8 +369,8 @@ export default function ExpensesTab() {
   )
 
   const totalExpenses = useMemo(
-    () => filteredExpenses.reduce((sum, e) => sum + (e.amount_base || e.amount), 0),
-    [filteredExpenses],
+    () => expenseTotals(filteredExpenses, baseCurrencyCode),
+    [filteredExpenses, baseCurrencyCode],
   )
 
   // Selection scoped to currently visible (filtered) rows
@@ -380,21 +391,15 @@ export default function ExpensesTab() {
     })
   }
 
-  const yearlyData = useMemo(
-    () =>
-      years
-        .map((year) => {
-          const yearExpenses = expenses.filter((e) => parseLocalDate(e.date).getFullYear() === year)
-          const total = yearExpenses.reduce((sum, e) => sum + (e.amount_base || e.amount), 0)
-          return {
-            year: year.toString(),
-            total: Math.round(total),
-            count: yearExpenses.length,
-          }
-        })
-        .sort((a, b) => parseInt(a.year) - parseInt(b.year)),
-    [years, expenses],
-  )
+  const availableChartCurrencies = useMemo(() => expenseTotals(expenses, baseCurrencyCode).map(total => total.currency), [expenses, baseCurrencyCode])
+  const selectedChartCurrency = chartCurrency !== null && availableChartCurrencies.includes(chartCurrency)
+    ? chartCurrency : availableChartCurrencies.includes(baseCurrencyCode) ? baseCurrencyCode : (availableChartCurrencies[0] ?? baseCurrencyCode)
+  const currencyLabel = (currency: string) => currency || t('unknownCurrency')
+  const yearlyData = useMemo(() => years.map(year => {
+    const yearExpenses = expenses.filter(e => parseLocalDate(e.date).getFullYear() === year)
+    const total = expenseTotals(yearExpenses, baseCurrencyCode).find(item => item.currency === selectedChartCurrency)?.amount ?? 0
+    return { year: year.toString(), total, count: yearExpenses.length }
+  }).sort((a,b) => parseInt(a.year)-parseInt(b.year)), [years, expenses, baseCurrencyCode, selectedChartCurrency])
 
   useEffect(() => {
     function handleUpload() {
@@ -549,6 +554,57 @@ export default function ExpensesTab() {
   if (memberFilter !== 'all')
     activeFilters.push({ key: 'mem', label: getMemberLabel(memberFilter), onClear: () => setMemberFilter('all') })
 
+  const hasFilteredResults = activeFilters.length > 0 || searchQuery.trim().length > 0
+
+  const yearlyChart = yearlyData.length > 0 ? (
+            <Card>
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm font-medium text-muted-foreground flex items-center gap-2">
+                  <BarChart3 className="h-4 w-4" />
+                  {t('expensesPerYear')} · {currencyLabel(selectedChartCurrency)}
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                {availableChartCurrencies.length > 1 && <Select value={selectedChartCurrency || 'unknown'} onValueChange={value => setChartCurrency(value === 'unknown' ? '' : value)}>
+                  <SelectTrigger aria-label={t('chartCurrency')} className="w-44 mb-3"><SelectValue /></SelectTrigger>
+                  <SelectContent>{availableChartCurrencies.map(currency => <SelectItem key={currency || 'unknown'} value={currency || 'unknown'}>{currencyLabel(currency)}</SelectItem>)}</SelectContent>
+                </Select>}
+                <div className="h-[120px]">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={yearlyData} margin={{ top: 5, right: 5, bottom: 5, left: 5 }}>
+                      <XAxis dataKey="year" tick={{ fontSize: 12 }} axisLine={false} tickLine={false} />
+                      <YAxis
+                        tick={{ fontSize: 10 }}
+                        axisLine={false}
+                        tickLine={false}
+                        tickFormatter={(value) => new Intl.NumberFormat(formatLocale, { notation: 'compact', maximumFractionDigits: 1 }).format(value)}
+                        width={40}
+                      />
+                      <Tooltip
+                        formatter={(value: number) => [
+                          `${value.toLocaleString(formatLocale)} ${currencyLabel(selectedChartCurrency)}`,
+                          tc('total'),
+                        ]}
+                        labelFormatter={(label) => `${t('year')} ${label}`}
+                        contentStyle={{
+                          backgroundColor: 'var(--popover)',
+                          border: 'none',
+                          borderRadius: '8px',
+                          boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
+                        }}
+                      />
+                      <Bar dataKey="total" radius={[4, 4, 0, 0]} isAnimationActive={!reducedMotion}>
+                        {yearlyData.map((entry, index) => (
+                          <Cell key={`cell-${index}`} fill={entry.year === yearFilter ? '#3b82f6' : '#93c5fd'} />
+                        ))}
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </CardContent>
+            </Card>
+  ) : null
+
   return (
     <PageTransition className="lg:flex-1 lg:min-h-0 lg:flex lg:flex-col">
       <div className="lg:flex lg:flex-col lg:h-full lg:min-h-0 space-y-6">
@@ -595,79 +651,29 @@ export default function ExpensesTab() {
         <div className="grid gap-4 md:grid-cols-2 lg:shrink-0">
           <StatCard
             label={
-              yearFilter !== 'all' ||
-              categoryFilter !== 'all' ||
-              supplierFilter !== 'all' ||
-              gigFilter !== 'all' ||
-              memberFilter !== 'all'
+              hasFilteredResults
                 ? `${t('filteredExpenses')} ${yearFilter !== 'all' ? yearFilter : ''} (${filteredExpenses.length} / ${expenses.length})`
                 : shouldFilter
                   ? t('myTotalExpenses')
                   : t('totalExpenses')
             }
-            value={`${totalExpenses.toLocaleString(formatLocale)} ${baseCurrencySymbol}`}
+            value={totalExpenses.map(total => `${total.amount.toLocaleString(formatLocale)} ${currencyLabel(total.currency)}`).join(' · ') || `0 ${baseCurrencyCode}`}
+            subtext={totalExpenses.length > 1 ? t('separateCurrencyTotals') : undefined}
           />
 
-          {yearlyData.length > 0 && (
-            <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground flex items-center gap-2">
-                  <BarChart3 className="h-4 w-4" />
-                  {t('expensesPerYear')}
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="h-[120px]">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={yearlyData} margin={{ top: 5, right: 5, bottom: 5, left: 5 }}>
-                      <XAxis dataKey="year" tick={{ fontSize: 12 }} axisLine={false} tickLine={false} />
-                      <YAxis
-                        tick={{ fontSize: 10 }}
-                        axisLine={false}
-                        tickLine={false}
-                        tickFormatter={(value) => `${(value / 1000).toFixed(0)}k`}
-                        width={40}
-                      />
-                      <Tooltip
-                        formatter={(value: number) => [
-                          `${value.toLocaleString(formatLocale)} ${baseCurrencySymbol}`,
-                          tc('total'),
-                        ]}
-                        labelFormatter={(label) => `${t('year')} ${label}`}
-                        contentStyle={{
-                          backgroundColor: 'var(--popover)',
-                          border: 'none',
-                          borderRadius: '8px',
-                          boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
-                        }}
-                      />
-                      <Bar dataKey="total" radius={[4, 4, 0, 0]}>
-                        {yearlyData.map((entry, index) => (
-                          <Cell key={`cell-${index}`} fill={entry.year === yearFilter ? '#3b82f6' : '#93c5fd'} />
-                        ))}
-                      </Bar>
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              </CardContent>
-            </Card>
-          )}
+          <div className="hidden md:block">{yearlyChart}</div>
         </div>
 
         <Card className="lg:flex-1 lg:min-h-0 lg:flex lg:flex-col">
           <CardHeader className="lg:shrink-0">
-            <div className="flex items-center justify-between gap-3">
-              <CardTitle className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <CardTitle className="flex items-center gap-2 shrink-0 text-sm">
                 <Receipt className="h-5 w-5" />
-                {yearFilter !== 'all' ||
-                categoryFilter !== 'all' ||
-                supplierFilter !== 'all' ||
-                gigFilter !== 'all' ||
-                memberFilter !== 'all'
+                {hasFilteredResults
                   ? `${t('expenses')} ${yearFilter !== 'all' ? yearFilter : ''} (${filteredExpenses.length} / ${expenses.length})`
                   : `${shouldFilter ? t('myExpenses') : t('allExpenses')} (${expenses.length})`}
               </CardTitle>
-              <div className="relative w-full max-w-xs">
+              <div className="relative flex-1 min-w-[140px] max-w-xs">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                 <Input
                   placeholder={`${tc('search')}...`}
@@ -760,7 +766,7 @@ export default function ExpensesTab() {
                   <>
                     <p>{t('noExpensesYet')}</p>
                     <p className="text-sm">{t('uploadOrImportHint')}</p>
-                    <Button variant="outline" size="sm" className="mt-3" onClick={() => setShowUploadDialog(true)}>
+                    <Button variant="outline" size="sm" className="mt-3 amida-primary-create" onClick={() => setShowUploadDialog(true)}>
                       <Upload className="h-4 w-4 mr-1" />
                       {t('uploadReceipt')}
                     </Button>
@@ -791,8 +797,8 @@ export default function ExpensesTab() {
                         </div>
                         <div className="min-w-0 flex-1">
                           <p className="font-medium text-sm truncate">{expense.supplier}</p>
-                          <div className="flex items-center gap-1.5 mt-0.5">
-                            <span className="text-xs text-muted-foreground">
+                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                            <span className="text-xs text-muted-foreground whitespace-nowrap">
                               {format(parseLocalDate(expense.date), 'd MMM yyyy', { locale: dateLocale })}
                             </span>
                             {expense.category && (
@@ -801,9 +807,11 @@ export default function ExpensesTab() {
                               </Badge>
                             )}
                             {expense.is_private && (
-                              <Badge variant="outline" className="text-xs border-dashed text-muted-foreground">
-                                {t('private')}
-                              </Badge>
+                              expense.reimbursement_payer_name ? (
+                                <span className="block max-w-full whitespace-normal text-xs font-normal text-muted-foreground [overflow-wrap:anywhere]">{t('paidByName', { name: expense.reimbursement_payer_name })}</span>
+                              ) : (
+                                <Badge variant="outline" className="text-xs border-dashed text-muted-foreground">{t('private')}</Badge>
+                              )
                             )}
                             {expense.sent_to_accountant_at && (
                               <Badge className="text-xs bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-300">
@@ -830,7 +838,7 @@ export default function ExpensesTab() {
                               formatLocale,
                             )}
                           </span>
-                          {expense.currency && expense.currency !== baseCurrencyCode && expense.amount_base && (
+                          {expense.currency && expense.currency !== baseCurrencyCode && expense.amount_base !== null && (
                             <p className="text-xs text-muted-foreground">
                               {expense.amount_base.toLocaleString(formatLocale)} {baseCurrencySymbol}
                             </p>
@@ -873,25 +881,25 @@ export default function ExpensesTab() {
 
                 {/* Desktop table view */}
                 <div ref={tableScrollRef} className="hidden lg:flex lg:flex-col lg:flex-1 lg:min-h-0 lg:overflow-auto">
-                  <Table>
+                  <Table className="table-fixed">
                     <TableHeader>
                       <TableRow>
-                        <TableHead className="w-10">
+                        <TableHead className="w-[4%]">
                           <Checkbox
                             checked={allVisibleSelected ? true : someVisibleSelected ? 'indeterminate' : false}
                             onCheckedChange={toggleSelectAllVisible}
                             aria-label={t('selectAll')}
                           />
                         </TableHead>
-                        <TableHead>{t('date')}</TableHead>
-                        <TableHead>{t('supplier')}</TableHead>
-                        <TableHead>{t('category')}</TableHead>
-                        <TableHead>{t('gig')}</TableHead>
-                        <TableHead>{t('amount')}</TableHead>
-                        <TableHead>{t('notes')}</TableHead>
-                        {isSharedMode && <TableHead>{t('createdBy')}</TableHead>}
-                        <TableHead className="w-16 text-center">{t('accountantShort')}</TableHead>
-                        <TableHead className="w-10"></TableHead>
+                        <TableHead className="w-[11%] whitespace-normal">{t('date')}</TableHead>
+                        <TableHead className="w-[17%] whitespace-normal">{t('supplier')}</TableHead>
+                        <TableHead className="w-[10%] whitespace-normal">{t('category')}</TableHead>
+                        <TableHead className="w-[15%] whitespace-normal">{t('gig')}</TableHead>
+                        <TableHead className="w-[13%] whitespace-normal">{t('amount')}</TableHead>
+                        <TableHead className="w-[11%] whitespace-normal">{t('notes')}</TableHead>
+                        {isSharedMode && <TableHead className="w-[9%] whitespace-normal">{t('createdBy')}</TableHead>}
+                        <TableHead className="w-[6%] whitespace-normal text-center">{t('accountantShort')}</TableHead>
+                        <TableHead className="w-[4%]"></TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -909,27 +917,29 @@ export default function ExpensesTab() {
                               aria-label={t('selectRow')}
                             />
                           </TableCell>
-                          <TableCell>{format(parseLocalDate(expense.date), 'PPP', { locale: dateLocale })}</TableCell>
-                          <TableCell className="font-medium">
-                            <div className="flex items-center gap-1.5">
-                              <span>{expense.supplier}</span>
+                          <TableCell className="whitespace-normal">{format(parseLocalDate(expense.date), 'PPP', { locale: dateLocale })}</TableCell>
+                          <TableCell className="font-medium whitespace-normal">
+                            <div className="flex min-w-0 flex-col items-start gap-1">
+                              <span className="line-clamp-2 break-words [overflow-wrap:anywhere]" title={expense.supplier || undefined}>{expense.supplier}</span>
                               {expense.is_private && (
-                                <Badge variant="outline" className="text-xs border-dashed text-muted-foreground">
-                                  {t('private')}
-                                </Badge>
+                                expense.reimbursement_payer_name ? (
+                                <span className="block max-w-full whitespace-normal text-xs font-normal text-muted-foreground [overflow-wrap:anywhere]">{t('paidByName', { name: expense.reimbursement_payer_name })}</span>
+                              ) : (
+                                <Badge variant="outline" className="text-xs border-dashed text-muted-foreground">{t('private')}</Badge>
+                              )
                               )}
                             </div>
                           </TableCell>
                           <TableCell>
                             {expense.category ? (
-                              <Badge variant="outline">{categoryLabel(expense.category, t)}</Badge>
+                              <Badge variant="outline" className="max-w-full whitespace-normal text-left">{categoryLabel(expense.category, t)}</Badge>
                             ) : (
                               <span className="text-sm text-muted-foreground">-</span>
                             )}
                           </TableCell>
                           <TableCell>
                             {expense.gig ? (
-                              <Badge variant="secondary" className="text-xs">
+                              <Badge variant="secondary" className="max-w-full text-xs whitespace-normal break-words [overflow-wrap:anywhere] text-left">
                                 {expense.gig.client?.name ||
                                   expense.gig.project_name ||
                                   format(parseLocalDate(expense.gig.date), 'd MMM', { locale: dateLocale })}
@@ -938,15 +948,15 @@ export default function ExpensesTab() {
                               <span className="text-sm text-muted-foreground">-</span>
                             )}
                           </TableCell>
-                          <TableCell className="font-medium">
+                          <TableCell className="font-medium whitespace-normal tabular-nums">
                             {expense.currency && expense.currency !== baseCurrencyCode ? (
                               <div>
                                 <span>
                                   {formatCurrency(expense.amount, expense.currency as SupportedCurrency, formatLocale)}
                                 </span>
-                                <span className="text-xs text-muted-foreground ml-1">
-                                  ({expense.amount_base?.toLocaleString(formatLocale)} {baseCurrencySymbol})
-                                </span>
+                                {expense.amount_base !== null && <span className="block text-xs text-muted-foreground">
+                                  ({expense.amount_base.toLocaleString(formatLocale)} {baseCurrencySymbol})
+                                </span>}
                               </div>
                             ) : (
                               <span>
@@ -954,12 +964,12 @@ export default function ExpensesTab() {
                               </span>
                             )}
                           </TableCell>
-                          <TableCell className="max-w-[300px]">
-                            <span className="text-sm text-muted-foreground line-clamp-1">{expense.notes || '-'}</span>
+                          <TableCell className="whitespace-normal">
+                            <span className="text-sm text-muted-foreground line-clamp-2 break-words [overflow-wrap:anywhere]">{expense.notes || '-'}</span>
                           </TableCell>
                           {isSharedMode && (
                             <TableCell>
-                              <span className="text-xs text-muted-foreground">{getMemberLabel(expense.user_id)}</span>
+                              <span className="block truncate text-xs text-muted-foreground" title={getMemberLabel(expense.user_id)}>{getMemberLabel(expense.user_id)}</span>
                             </TableCell>
                           )}
                           <TableCell className="text-center">
@@ -995,6 +1005,8 @@ export default function ExpensesTab() {
           </CardContent>
           <ScrollIndicator targetRef={tableScrollRef} />
         </Card>
+
+        <div className="md:hidden">{yearlyChart}</div>
 
         <UploadReceiptDialog
           open={showUploadDialog}
@@ -1063,7 +1075,7 @@ export default function ExpensesTab() {
               <div className="absolute top-2 right-2 z-10 flex gap-1">
                 {previewUrl && (
                   <button
-                    onClick={() => previewUrl && downloadFile(previewUrl, `kvitto.${previewIsPdf ? 'pdf' : 'jpg'}`)}
+                    onClick={() => previewUrl && downloadFile(previewUrl, `kvitto.${previewIsPdf ? 'pdf' : 'jpg'}`).catch(() => toast.error(t('exportFailed')))}
                     className="p-2 bg-black/50 hover:bg-black/70 rounded-full text-white transition-colors"
                     title={tc('download')}
                   >

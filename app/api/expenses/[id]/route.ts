@@ -1,3 +1,4 @@
+import { getRateServer, SUPPORTED_CURRENCIES, type SupportedCurrency } from '@/lib/currency/exchange'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { updateExpenseSchema } from '@/lib/schemas/expense'
@@ -39,7 +40,35 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     if (supplier !== undefined) updateData.supplier = supplier
     if (amount !== undefined) updateData.amount = amount
     if (currency !== undefined) updateData.currency = currency
-    if (amount_base !== undefined) updateData.amount_base = amount_base
+    if (amount !== undefined || currency !== undefined || date !== undefined || amount_base !== undefined) {
+      const { data: current, error: readError } = await supabase.from('expenses')
+        .select('amount,currency,date,company_id').eq('id', id).single()
+      if (readError || !current) return NextResponse.json({ error: 'Expense could not be loaded' }, { status: 404 })
+      const conversionChanged = (amount !== undefined && amount !== current.amount) ||
+        (currency !== undefined && currency !== current.currency) || (date !== undefined && date !== current.date)
+      if (conversionChanged) {
+        const { data: company, error: companyError } = await supabase.from('companies')
+          .select('base_currency').eq('id', current.company_id!).single()
+        const base = company?.base_currency as SupportedCurrency
+        const nextCurrency = (currency ?? current.currency) as SupportedCurrency
+        const nextAmount = amount ?? current.amount
+        const nextDate = date ?? current.date
+        if (companyError || !SUPPORTED_CURRENCIES.includes(base)) {
+          return NextResponse.json({ error: 'Company currency could not be verified' }, { status: 503 })
+        }
+        if (!SUPPORTED_CURRENCIES.includes(nextCurrency) || !Number.isFinite(nextAmount)) {
+          return NextResponse.json({ error: 'Invalid currency or amount' }, { status: 400 })
+        }
+        try {
+          const rate = await getRateServer(nextCurrency, base, nextDate)
+          const converted = Math.round(nextAmount * rate * 100) / 100
+          if (!Number.isFinite(rate) || rate <= 0 || !Number.isFinite(converted)) throw new Error('Invalid conversion')
+          updateData.amount_base = converted
+        } catch {
+          return NextResponse.json({ error: 'Currency conversion unavailable. Nothing was changed; please retry.' }, { status: 503 })
+        }
+      }
+    }
     if (category !== undefined) updateData.category = category
     if (notes !== undefined) updateData.notes = notes || null
     if (gig_id !== undefined) updateData.gig_id = gig_id || null

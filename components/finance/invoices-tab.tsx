@@ -1,8 +1,11 @@
 'use client'
 
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import { useCompany } from '@/lib/hooks/use-company'
+import { expenseTotals } from '@/lib/currency/expense-totals'
+import { invoiceNetTotals } from '@/lib/currency/invoice-net-totals'
 import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
 import { parseLocalDate, localToday } from '@/lib/dates'
 import { useGigFilter } from '@/lib/hooks/use-gig-filter'
@@ -51,6 +54,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { PdfViewer } from '@/components/ui/pdf-viewer'
 import { PageTransition } from '@/components/ui/page-transition'
 import { claimAction } from '@/lib/pending-action'
+import { confirmedWrite } from '@/lib/confirmed-write'
 
 type Invoice = {
   id: string
@@ -78,6 +82,7 @@ type Invoice = {
 }
 
 type Client = {
+  archived_at?: string | null
   id: string
   name: string
 }
@@ -86,7 +91,8 @@ type GigExpense = {
   id: string
   supplier: string
   amount: number
-  amount_base: number
+  amount_base: number | null
+  currency?: string | null
   category: string | null
   notes: string | null
 }
@@ -128,7 +134,7 @@ export default function InvoicesTab() {
   const formatLocale = useFormatLocale()
   const tTeam = useTranslations('team')
   const { company, members, allMembers } = useCompany()
-  const { symbol: baseCurrencySymbol } = useBaseCurrency()
+  const { code: baseCurrency } = useBaseCurrency()
   const { shouldFilter, currentUserId: filterUserId, loaded: filterLoaded } = useGigFilter()
   const isSharedMode = company?.gig_visibility === 'shared' && members.length > 1
   const [currentUserId, setCurrentUserId] = useState<string>('')
@@ -175,7 +181,8 @@ export default function InvoicesTab() {
     })
   }, [supabase.auth])
 
-  function getMemberLabel(userId: string): string {
+  function getMemberLabel(userId: string | null): string {
+    if (!userId) return tTeam('formerMember')
     if (userId === currentUserId) return tTeam('me')
     const member = allMembers.find((m) => m.user_id === userId)
     if (member?.full_name) return member.full_name.split(' ')[0]
@@ -186,6 +193,7 @@ export default function InvoicesTab() {
   // SWR: Invoices + reminder counts
   const {
     data: invoiceData,
+    error: invoiceReadError,
     isLoading: loading,
     mutate: mutateInvoices,
   } = useSWR(
@@ -221,6 +229,17 @@ export default function InvoicesTab() {
     },
     { revalidateOnFocus: true, dedupingInterval: 10_000 },
   )
+
+  const requestedEdit = useSearchParams().get('edit')
+  const openedEdit = useRef<string | null>(null)
+  useEffect(() => {
+    if (!requestedEdit || openedEdit.current === requestedEdit || !invoiceData) return
+    const invoice = invoiceData.invoices.find(item => item.id === requestedEdit)
+    if (!invoice) return
+    openedEdit.current = requestedEdit
+    setSelectedInvoice(invoice)
+    setShowEditDialog(true)
+  }, [requestedEdit, invoiceData])
 
   // Mark overdue invoices once on mount (not on every focus revalidation — that
   // fired a table-wide UPDATE every time the window regained focus).
@@ -261,7 +280,7 @@ export default function InvoicesTab() {
   const { data: clients = [] } = useSWR<Client[]>(
     'clients-for-invoices',
     async () => {
-      const { data } = await supabase.from('clients').select('id, name').order('name')
+      const { data } = await supabase.from('clients').select('id, name, archived_at').order('name')
       return (data || []) as Client[]
     },
     { revalidateOnFocus: true, dedupingInterval: 30_000 },
@@ -319,6 +338,7 @@ export default function InvoicesTab() {
         supplier: string
         amount: number
         amount_base: number | null
+        currency: string | null
         category: string | null
         notes: string | null
       }
@@ -326,7 +346,7 @@ export default function InvoicesTab() {
       if (gigIds.length > 0) {
         const { data: expenses } = await supabase
           .from('expenses')
-          .select('id, gig_id, supplier, amount, amount_base, category, notes')
+          .select('id, gig_id, supplier, amount, amount_base, currency, category, notes')
           .in('gig_id', gigIds)
         expensesData = (expenses || []) as ExpenseRow[]
       }
@@ -339,7 +359,8 @@ export default function InvoicesTab() {
             id: expense.id,
             supplier: expense.supplier,
             amount: expense.amount,
-            amount_base: expense.amount_base || expense.amount,
+            amount_base: expense.amount_base,
+            currency: expense.currency,
             category: expense.category,
             notes: expense.notes,
           })
@@ -381,35 +402,32 @@ export default function InvoicesTab() {
     { revalidateOnFocus: true, dedupingInterval: 10_000 },
   )
 
-  // SWR: Upcoming revenue
-  const { data: upcomingRevenue = 0 } = useSWR(
-    'upcoming-revenue',
+  // Keep the summary cache scoped to the current account and All/Mine filter.
+  const { data: upcomingGigs, error: upcomingReadError } = useSWR(
+    filterLoaded && filterUserId ? ['upcoming-revenue', filterUserId, shouldFilter] : null,
     async () => {
-      const today = localToday()
-      const { data: upcoming } = await supabase
-        .from('gigs')
-        .select('fee, fee_base')
-        .gte('date', today)
-        .eq('status', 'accepted')
-      return (upcoming || []).reduce(
-        (sum, g: { fee: number | null; fee_base: number | null }) => sum + (g.fee_base ?? g.fee ?? 0),
-        0,
-      )
+      let query = supabase.from('gigs').select('fee, fee_base, currency')
+        .gte('date', localToday()).eq('status', 'accepted')
+      if (shouldFilter) query = query.eq('user_id', filterUserId)
+      const { data, error } = await query
+      if (error) throw error
+      return data || []
     },
     { revalidateOnFocus: true, dedupingInterval: 30_000 },
   )
 
   // Income cards are event-based (gigs invoiced/paid), consistent with the
   // dashboard and analytics, so a gig invoiced without an Amida invoice counts.
-  const { data: invoicedPaidGigs = [] } = useSWR<
-    { date: string; status: string; fee: number | null; fee_base: number | null }[]
+  const { data: invoicedPaidGigs, error: incomeReadError } = useSWR<
+    { date: string; status: string; fee: number | null; fee_base: number | null; currency: string | null }[]
   >(
     filterLoaded ? ['invoiced-paid-gigs', shouldFilter, filterUserId] : null,
     async () => {
-      let q = supabase.from('gigs').select('date, status, fee, fee_base').in('status', ['invoiced', 'paid'])
+      let q = supabase.from('gigs').select('date, status, fee, fee_base, currency').in('status', ['invoiced', 'paid'])
       if (shouldFilter && filterUserId) q = q.eq('user_id', filterUserId)
-      const { data } = await q
-      return (data || []) as { date: string; status: string; fee: number | null; fee_base: number | null }[]
+      const { data, error } = await q
+      if (error) throw error
+      return (data || []) as { date: string; status: string; fee: number | null; fee_base: number | null; currency: string | null }[]
     },
     { revalidateOnFocus: true, dedupingInterval: 10_000 },
   )
@@ -474,8 +492,8 @@ export default function InvoicesTab() {
 
   async function handleMarkAsSent(invoiceId: string) {
     try {
-      const { error } = await supabase.from('invoices').update({ status: 'sent' }).eq('id', invoiceId)
-      if (error) throw error
+      const saved = await confirmedWrite(() => supabase.from('invoices').update({ status: 'sent' }).eq('id', invoiceId).select('id').single(), 'id', invoiceId)
+      if (!saved) throw new Error('Invoice update not confirmed')
       toast.success(t('markedAsSent'))
       mutateInvoices()
     } catch {
@@ -484,39 +502,24 @@ export default function InvoicesTab() {
   }
 
   async function markAsPaid(id: string) {
-    const { error } = await supabase
-      .from('invoices')
-      .update({
-        status: 'paid',
-        paid_date: localToday(),
+    try {
+      const { data, error } = await supabase.rpc('mark_invoice_paid', {
+        p_invoice_id: id, p_paid_date: localToday(),
       })
-      .eq('id', id)
-
-    if (error) {
-      console.error('Error marking as paid:', error)
-      toast.error(tToast('statusUpdateError'))
-      return
-    }
-
-    // Mirror onto the linked gigs (junction + legacy gig_id) so the gig-based
-    // "Paid this year" income figure reflects it.
-    const { data: junction } = await supabase.from('invoice_gigs').select('gig_id').eq('invoice_id', id)
-    const legacyGigId = allInvoices.find((i) => i.id === id)?.gig_id
-    const gigIds = [
-      ...new Set([...(junction || []).map((g: { gig_id: string }) => g.gig_id), ...(legacyGigId ? [legacyGigId] : [])]),
-    ]
-    if (gigIds.length > 0) {
-      await supabase.from('gigs').update({ status: 'paid' }).in('id', gigIds)
+      if (error || data !== id) throw new Error('Payment update not confirmed')
       document.dispatchEvent(new Event('gig-status-changed'))
+    } catch {
+      toast.error(tToast('statusUpdateError'))
+    } finally {
+      // A lost response may follow a committed transaction; show actual state.
+      void mutateInvoices()
     }
-
-    mutateInvoices()
   }
 
   async function toggleSentToAccountant(invoice: Invoice) {
     const newValue = invoice.sent_to_accountant_at ? null : new Date().toISOString()
-    const { error } = await supabase.from('invoices').update({ sent_to_accountant_at: newValue }).eq('id', invoice.id)
-    if (error) {
+    const saved = await confirmedWrite(() => supabase.from('invoices').update({ sent_to_accountant_at: newValue }).eq('id', invoice.id).select('id').single(), 'id', invoice.id)
+    if (!saved) {
       toast.error(tToast('statusUpdateError'))
     } else {
       toast.success(newValue ? tToast('markedSentToAccountant') : tToast('unmarkedSentToAccountant'))
@@ -556,16 +559,21 @@ export default function InvoicesTab() {
 
   async function markSelectedSentToAccountant(sent: boolean) {
     if (selectedIds.size === 0) return
-    const { error } = await supabase
-      .from('invoices')
-      .update({ sent_to_accountant_at: sent ? new Date().toISOString() : null })
-      .in('id', Array.from(selectedIds))
-    if (error) {
-      toast.error(tToast('statusUpdateError'))
-    } else {
+    const requestedIds = Array.from(selectedIds)
+    try {
+      const { data, error } = await supabase
+        .from('invoices')
+        .update({ sent_to_accountant_at: sent ? new Date().toISOString() : null })
+        .in('id', requestedIds).select('id')
+      const confirmedIds = new Set((data || []).map(row => row.id))
+      if (error || requestedIds.some(id => !confirmedIds.has(id))) throw new Error('Incomplete invoice update')
       toast.success(sent ? tToast('markedSentToAccountant') : tToast('unmarkedSentToAccountant'))
       clearSelection()
-      mutateInvoices()
+    } catch {
+      toast.error(tToast('bulkUpdateUnconfirmed'))
+    } finally {
+      // A partial response may follow a committed subset; reload its actual state.
+      void mutateInvoices()
     }
   }
 
@@ -575,27 +583,12 @@ export default function InvoicesTab() {
   }
 
   async function deleteInvoice(invoice: Invoice) {
-    // Get all linked gig IDs before deleting
-    const { data: linkedGigs } = await supabase.from('invoice_gigs').select('gig_id').eq('invoice_id', invoice.id)
-    const gigIds = (linkedGigs || []).map((g: { gig_id: string }) => g.gig_id)
-
-    // Also check legacy gig_id
-    if (invoice.gig_id && !gigIds.includes(invoice.gig_id)) {
-      gigIds.push(invoice.gig_id)
-    }
-
-    await supabase.from('invoice_lines').delete().eq('invoice_id', invoice.id)
-
-    const { error } = await supabase.from('invoices').delete().eq('id', invoice.id)
+    const { error } = await supabase.rpc('delete_invoice_with_links', { p_invoice_id: invoice.id })
 
     if (error) {
       console.error('Error deleting invoice:', error)
       toast.error(tToast('deleteInvoiceError', { error: error.message }))
     } else {
-      // Revert all linked gigs back to completed
-      if (gigIds.length > 0) {
-        await supabase.from('gigs').update({ status: 'completed' }).in('id', gigIds)
-      }
       mutateInvoices()
       mutatePendingGigs()
       document.dispatchEvent(new Event('gig-status-changed'))
@@ -609,36 +602,30 @@ export default function InvoicesTab() {
         {(() => {
           const currentYear = new Date().getFullYear()
           // Invoiced/Paid are event-based (gigs by status), matching analytics.
-          const gigAmount = (g: { fee: number | null; fee_base: number | null }) => g.fee_base ?? g.fee ?? 0
-          const yearGigs = invoicedPaidGigs.filter((g) => parseLocalDate(g.date).getFullYear() === currentYear)
-          const invoicedThisYear = Math.round(yearGigs.reduce((sum, g) => sum + gigAmount(g), 0))
-          const paidThisYear = Math.round(
-            yearGigs.filter((g) => g.status === 'paid').reduce((sum, g) => sum + gigAmount(g), 0),
-          )
-          // Unpaid stays document-based — it's about invoices you've issued (AR).
-          const unpaidTotal = Math.round(
-            allInvoices
-              .filter((i) => i.status === 'sent' || i.status === 'overdue')
-              .reduce((sum, i) => sum + (i.subtotal || 0) * (i.exchange_rate || 1), 0),
-          )
+          const gigTotals = (rows: { fee: number | null; fee_base: number | null; currency: string | null }[]) => expenseTotals(rows.map(g => ({ amount: g.fee ?? 0, amount_base: g.fee_base, currency: g.currency })), baseCurrency)
+          const yearGigs = (invoicedPaidGigs || []).filter(g => parseLocalDate(g.date).getFullYear() === currentYear)
+          const renderTotals = (totals: { amount: number; currency: string }[], ready: boolean) => ready
+            ? (totals.length ? totals : [{amount: 0, currency: baseCurrency}]).map(row => <span className="block text-lg md:text-xl tabular-nums" key={row.currency}>{row.amount.toLocaleString(formatLocale, { maximumFractionDigits: 2 })} {row.currency || '—'}</span>)
+            : '—'
+          const unpaid = allInvoices.filter(i => i.status === 'sent' || i.status === 'overdue')
 
           return (
-            <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+            <div className="invoice-summary-grid grid grid-cols-2 gap-4 md:grid-cols-4">
               <StatCard
-                label={t('invoicedYear', { year: currentYear })}
-                value={`${Math.round(invoicedThisYear).toLocaleString(formatLocale)} ${baseCurrencySymbol}`}
+                label={t('invoicedGigsYear', { year: currentYear })}
+                value={renderTotals(gigTotals(yearGigs), !!invoicedPaidGigs && !incomeReadError)}
               />
               <StatCard
-                label={t('paidYear', { year: currentYear })}
-                value={`${paidThisYear.toLocaleString(formatLocale)} ${baseCurrencySymbol}`}
+                label={t('paidGigsYear', { year: currentYear })}
+                value={renderTotals(gigTotals(yearGigs.filter(g => g.status === 'paid')), !!invoicedPaidGigs && !incomeReadError)}
               />
               <StatCard
-                label={t('unpaid')}
-                value={`${unpaidTotal.toLocaleString(formatLocale)} ${baseCurrencySymbol}`}
+                label={t('unpaidExcludingVat')}
+                value={renderTotals(invoiceNetTotals(unpaid, baseCurrency), !!invoiceData && !invoiceReadError)}
               />
               <StatCard
                 label={t('upcomingRevenue')}
-                value={`${upcomingRevenue.toLocaleString(formatLocale)} ${baseCurrencySymbol}`}
+                value={renderTotals(gigTotals(upcomingGigs || []), !!upcomingGigs && !upcomingReadError)}
               />
             </div>
           )
@@ -676,7 +663,7 @@ export default function InvoicesTab() {
                   </div>
                 </CardHeader>
                 <CardContent>
-                  <Table className="table-fixed">
+                  <Table className="pending-invoices-table table-fixed">
                     <TableHeader>
                       <TableRow>
                         <TableHead className="w-8"></TableHead>
@@ -692,6 +679,7 @@ export default function InvoicesTab() {
                         <TableRow key={gig.id}>
                           <TableCell onClick={(e) => e.stopPropagation()}>
                             <Checkbox
+                              aria-label={`${gig.client_name} · ${gig.project_name || gig.date}`}
                               checked={selectedPendingGigIds.has(gig.id)}
                               onCheckedChange={(checked) => {
                                 const newIds = new Set(selectedPendingGigIds)

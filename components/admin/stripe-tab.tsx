@@ -25,10 +25,10 @@ type AuditEvent = {
 
 type StripeData = {
   metrics: {
-    mrr: number
-    arr: number
-    monthlyCount: number
-    yearlyCount: number
+    mrr: number | null
+    arr: number | null
+    monthlyCount: number | null
+    yearlyCount: number | null
     adminSetCount: number
     activePro: number
     cancelingCount: number
@@ -58,7 +58,8 @@ export function StripeTab({ data }: { data: StripeData | null }) {
 
     if (event.action === 'INSERT') return t('eventNewSubscription')
     if (fields.includes('plan')) {
-      return newData.plan === 'pro' ? t('eventUpgrade') : t('eventDowngrade')
+      const names: Record<string, string> = { free: 'Free', pro: 'Pro', team: 'Business' }
+      return t('planChanged', { plan: names[String(newData.plan)] ?? String(newData.plan || '—') })
     }
     if (fields.includes('cancel_at_period_end') && newData.cancel_at_period_end) {
       return t('eventCancelRequested')
@@ -127,9 +128,14 @@ export function StripeTab({ data }: { data: StripeData | null }) {
                 variant="outline"
                 size="icon"
                 className="shrink-0"
-                onClick={() => {
-                  navigator.clipboard.writeText(webhookUrl)
-                  toast.success(t('copied'))
+                aria-label={t('copyWebhook')}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(webhookUrl)
+                    toast.success(t('copied'))
+                  } catch {
+                    toast.error(t('copyWebhookFailed'))
+                  }
                 }}
               >
                 <Copy className="h-4 w-4" />
@@ -151,27 +157,25 @@ export function StripeTab({ data }: { data: StripeData | null }) {
         <Card>
           <CardContent className="pt-4">
             <p className="text-xs text-muted-foreground">{t('mrr')}</p>
-            <p className="text-2xl font-bold">{metrics.mrr} SEK</p>
+            <p className="text-2xl font-bold">{metrics.mrr == null ? '—' : metrics.mrr.toLocaleString(formatLocale, { style: 'currency', currency: 'SEK' })}</p>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="pt-4">
             <p className="text-xs text-muted-foreground">{t('arr')}</p>
-            <p className="text-2xl font-bold">{metrics.arr} SEK</p>
+            <p className="text-2xl font-bold">{metrics.arr == null ? '—' : metrics.arr.toLocaleString(formatLocale, { style: 'currency', currency: 'SEK' })}</p>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="pt-4">
             <p className="text-xs text-muted-foreground">{t('monthlySubscribers')}</p>
-            <p className="text-2xl font-bold">{metrics.monthlyCount}</p>
-            <p className="text-xs text-muted-foreground">{t('perMonth')}</p>
+            <p className="text-2xl font-bold">{metrics.monthlyCount ?? '—'}</p>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="pt-4">
             <p className="text-xs text-muted-foreground">{t('yearlySubscribers')}</p>
-            <p className="text-2xl font-bold">{metrics.yearlyCount}</p>
-            <p className="text-xs text-muted-foreground">{t('perYear')}</p>
+            <p className="text-2xl font-bold">{metrics.yearlyCount ?? '—'}</p>
           </CardContent>
         </Card>
       </div>
@@ -185,7 +189,7 @@ export function StripeTab({ data }: { data: StripeData | null }) {
               {metrics.activePro}
               {metrics.adminSetCount > 0 && (
                 <span className="text-sm font-normal text-muted-foreground ml-1">
-                  (+{metrics.adminSetCount} {t('adminSetPro')})
+                  ({metrics.adminSetCount} {t('adminSetPro')})
                 </span>
               )}
             </p>

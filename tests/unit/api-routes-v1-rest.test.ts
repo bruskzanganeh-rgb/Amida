@@ -98,6 +98,7 @@ function chainMock(data: unknown = null, error: unknown = null, count = 0) {
     'update',
     'delete',
     'eq',
+    'is',
     'neq',
     'in',
     'gte',
@@ -149,6 +150,7 @@ function makeParams(obj: Record<string, string>) {
 
 function mockSupabaseFrom(fromImpl: (...args: unknown[]) => unknown) {
   vi.mocked(createAdminClient).mockReturnValue({
+    rpc: vi.fn(async(name:string)=>({data:name==='begin_account_external_operation'?'operation':true,error:null})),
     from: vi.fn().mockImplementation(fromImpl),
     storage: {
       from: vi.fn().mockReturnValue({
@@ -298,26 +300,8 @@ describe('PATCH /api/v1/gigs/[id]', () => {
       data: { status: 'completed' },
     })
 
-    let callCount = 0
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          // Verify exists
-          const ch = chainMock()
-          ch.single = vi.fn().mockResolvedValue({ data: { id: 'g1' }, error: null })
-          return ch
-        }
-        if (callCount === 2) {
-          // Update gig
-          return chainMock(null, null)
-        }
-        // Re-fetch
-        const ch = chainMock()
-        ch.single = vi.fn().mockResolvedValue({ data: { id: 'g1', status: 'completed' }, error: null })
-        return ch
-      }),
-    } as never)
+    const rpc = vi.fn().mockResolvedValue({ data: { id: 'g1', status: 'completed' }, error: null })
+    vi.mocked(createAdminClient).mockReturnValue({ rpc } as never)
 
     const { PATCH } = await import('@/app/api/v1/gigs/[id]/route')
     const req = new Request('http://localhost/api/v1/gigs/g1', {
@@ -327,6 +311,8 @@ describe('PATCH /api/v1/gigs/[id]', () => {
     })
     const res = await PATCH(req as never, makeParams({ id: 'g1' }) as never)
     const body = await res.json()
+    expect(res.status).toBe(200)
+    expect(rpc).toHaveBeenCalledWith('update_api_gig_with_dates', { p_user_id: 'user-1', p_id: 'g1', p_gig: { status: 'completed' }, p_dates: undefined })
     expect(body.success).toBe(true)
   })
 
@@ -409,17 +395,8 @@ describe('DELETE /api/v1/gigs/[id]', () => {
     vi.mocked(rateLimit).mockReturnValue({ success: true, remaining: 10 })
     mockAuthSuccess()
 
-    let callCount = 0
     vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockImplementation(() => {
-        callCount++
-        if (callCount === 1) return chainMock({ id: 'g1' }, null) // ownership check
-        if (callCount === 2) return chainMock(null, null) // gig_dates delete
-        // gigs delete throws
-        const ch = chainMock()
-        ch.then = (_resolve: unknown, reject: (e: Error) => void) => reject(new Error('DB fail'))
-        return ch
-      }),
+      from: vi.fn().mockReturnValue(chainMock(null, { message: 'DB fail' })),
     } as never)
 
     const { DELETE } = await import('@/app/api/v1/gigs/[id]/route')
@@ -451,12 +428,13 @@ describe('GET /api/v1/gigs/[id]/attachments', () => {
     expect(res.status).toBe(401)
   })
 
-  it('returns attachments on happy path', async () => {
+  it.each([['g1/test.pdf', 'https://signed.url'], ['g2/test.pdf', null]])('returns only links in the gig folder for %s', async (filePath, expectedUrl) => {
     vi.mocked(rateLimit).mockReturnValue({ success: true, remaining: 10 })
     mockAuthSuccess()
 
     let callCount = 0
     vi.mocked(createAdminClient).mockReturnValue({
+      rpc: vi.fn().mockResolvedValue({ data: true, error: null }),
       from: vi.fn().mockImplementation(() => {
         callCount++
         if (callCount === 1) {
@@ -475,7 +453,7 @@ describe('GET /api/v1/gigs/[id]/attachments', () => {
               file_type: 'application/pdf',
               category: 'gig_info',
               uploaded_at: '2026-01-01',
-              file_path: 'g1/test.pdf',
+              file_path: filePath,
             },
           ],
           null,
@@ -496,6 +474,7 @@ describe('GET /api/v1/gigs/[id]/attachments', () => {
     const body = await res.json()
     expect(body.success).toBe(true)
     expect(body.data).toHaveLength(1)
+    expect(body.data[0].url).toBe(expectedUrl)
     expect(body.data[0].file_name).toBe('test.pdf')
   })
 
@@ -568,12 +547,13 @@ describe('DELETE /api/v1/gigs/[id]/attachments/[attachmentId]', () => {
     expect(res.status).toBe(401)
   })
 
-  it('deletes attachment on happy path', async () => {
+  it.each([['g1/test.pdf', 200], ['g2/test.pdf', 409]])('checks the file folder before deleting %s', async (filePath, status) => {
     vi.mocked(rateLimit).mockReturnValue({ success: true, remaining: 10 })
     mockAuthSuccess()
 
     let callCount = 0
     vi.mocked(createAdminClient).mockReturnValue({
+      rpc: vi.fn().mockResolvedValue({ data: true, error: null }),
       from: vi.fn().mockImplementation(() => {
         callCount++
         if (callCount === 1) {
@@ -585,7 +565,7 @@ describe('DELETE /api/v1/gigs/[id]/attachments/[attachmentId]', () => {
         if (callCount === 2) {
           // Get attachment
           const ch = chainMock()
-          ch.single = vi.fn().mockResolvedValue({ data: { file_path: 'g1/test.pdf' }, error: null })
+          ch.single = vi.fn().mockResolvedValue({ data: { file_path: filePath }, error: null })
           return ch
         }
         // Delete from DB
@@ -605,6 +585,12 @@ describe('DELETE /api/v1/gigs/[id]/attachments/[attachmentId]', () => {
     })
     const res = await DELETE(req as never, makeParams({ id: 'g1', attachmentId: 'a1' }) as never)
     const body = await res.json()
+    expect(res.status).toBe(status)
+    if (status === 409) {
+      expect(callCount).toBe(2)
+      expect(vi.mocked(createAdminClient).mock.results.at(-1)?.value.storage.from).not.toHaveBeenCalled()
+      return
+    }
     expect(body.success).toBe(true)
     expect(body.data.deleted).toBe(true)
   })
@@ -688,16 +674,17 @@ describe('POST /api/v1/gigs/[id]/attachments', () => {
     mockAuthSuccess()
 
     const { checkStorageQuota } = await import('@/lib/usage')
-    vi.mocked(checkStorageQuota).mockResolvedValue({ allowed: true, used: 0, limit: 100 } as never)
+    vi.mocked(checkStorageQuota).mockResolvedValue({ allowed: true, usedBytes: 0, limitBytes: 100 } as never)
 
     let callCount = 0
     vi.mocked(createAdminClient).mockReturnValue({
+      rpc: vi.fn(async (name: string) => ({ data: name === 'begin_account_external_operation' ? 'operation-1' : true, error: null })),
       from: vi.fn().mockImplementation(() => {
         callCount++
         if (callCount === 1) {
           // gig ownership check
           const ch = chainMock()
-          ch.single = vi.fn().mockResolvedValue({ data: { id: 'g1' }, error: null })
+          ch.single = vi.fn().mockResolvedValue({ data: { id: 'g1', company_id: 'company-1' }, error: null })
           return ch
         }
         if (callCount === 2) {
@@ -748,15 +735,16 @@ describe('POST /api/v1/gigs/[id]/attachments', () => {
     mockAuthSuccess()
 
     const { checkStorageQuota } = await import('@/lib/usage')
-    vi.mocked(checkStorageQuota).mockResolvedValue({ allowed: true } as never)
+    vi.mocked(checkStorageQuota).mockResolvedValue({ allowed: true, limitBytes: 100 } as never)
 
     let callCount = 0
     vi.mocked(createAdminClient).mockReturnValue({
+      rpc: vi.fn(async (name: string) => ({ data: name === 'begin_account_external_operation' ? 'operation-1' : true, error: null })),
       from: vi.fn().mockImplementation(() => {
         callCount++
         if (callCount === 1) {
           const ch = chainMock()
-          ch.single = vi.fn().mockResolvedValue({ data: { id: 'g1' }, error: null })
+          ch.single = vi.fn().mockResolvedValue({ data: { id: 'g1', company_id: 'company-1' }, error: null })
           return ch
         }
         if (callCount === 2) {
@@ -1802,12 +1790,12 @@ describe('POST /api/v1/expenses/[id]/receipt', () => {
     mockAuthSuccess()
 
     const { checkStorageQuota } = await import('@/lib/usage')
-    vi.mocked(checkStorageQuota).mockResolvedValue({ allowed: true, used: 0, limit: 100 } as never)
+    vi.mocked(checkStorageQuota).mockResolvedValue({ allowed: true, usedBytes: 0, limitBytes: 50000000 } as never)
 
     mockSupabaseFrom(() => {
       const ch = chainMock()
       ch.single = vi.fn().mockResolvedValue({
-        data: { attachment_url: null, date: '2026-02-01' },
+        data: { company_id:'company', attachment_url: null, date: '2026-02-01' },
         error: null,
       })
       return ch
@@ -1832,12 +1820,12 @@ describe('POST /api/v1/expenses/[id]/receipt', () => {
     mockAuthSuccess()
 
     const { checkStorageQuota } = await import('@/lib/usage')
-    vi.mocked(checkStorageQuota).mockResolvedValue({ allowed: true, used: 0, limit: 100 } as never)
+    vi.mocked(checkStorageQuota).mockResolvedValue({ allowed: true, usedBytes: 0, limitBytes: 50000000 } as never)
 
     mockSupabaseFrom(() => {
       const ch = chainMock()
       ch.single = vi.fn().mockResolvedValue({
-        data: { attachment_url: null, date: '2026-02-01' },
+        data: { company_id:'company', attachment_url: null, date: '2026-02-01' },
         error: null,
       })
       return ch
@@ -1957,7 +1945,7 @@ describe('DELETE /api/v1/expenses/[id]/receipt', () => {
           })
           return ch
         }
-        return chainMock(null, null)
+        return chainMock({ id: 'e1' }, null)
       }),
       storage: {
         from: vi.fn().mockReturnValue({
@@ -2273,27 +2261,29 @@ describe('GET /api/v1/summary', () => {
     vi.mocked(rateLimit).mockReturnValue({ success: true, remaining: 10 })
     mockAuthSuccess()
 
-    const gigsChain = chainMock([{ id: 'g1', project_name: 'Concert', fee: 5000, status: 'accepted' }], null)
+    const gigsChain = chainMock([{ id: 'g1', project_name: 'Concert', fee: 5000, currency: 'SEK', status: 'accepted' }], null)
     const invoicesChain = chainMock([{ id: 'inv1', total: 1250, status: 'sent' }], null)
     const expensesChain = chainMock([{ id: 'e1', supplier: 'Store', amount: 100 }], null)
     const yearGigsChain = chainMock(
       [
-        { fee: 5000, status: 'accepted' },
-        { fee: 3000, status: 'completed' },
+        { fee: 5000, currency: 'SEK', status: 'accepted' },
+        { fee: 3000, currency: 'SEK', status: 'completed' },
       ],
       null,
     )
     const yearInvoicesChain = chainMock(
       [
-        { total: 5000, total_base: 5000, status: 'paid' },
-        { total: 1250, total_base: 1250, status: 'sent' },
+        { total: 5000, total_base: 5000, currency: 'SEK', status: 'paid' },
+        { total: 1250, total_base: 1250, currency: 'SEK', status: 'sent' },
       ],
       null,
     )
 
     let callCount = 0
     vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockImplementation(() => {
+      from: vi.fn().mockImplementation((table: string) => {
+        if (table === 'company_members') return chainMock({ company_id: 'comp-1' })
+        if (table === 'companies') return chainMock({ base_currency: 'SEK' })
         callCount++
         if (callCount === 1) return gigsChain
         if (callCount === 2) return invoicesChain
@@ -2326,7 +2316,11 @@ describe('GET /api/v1/summary', () => {
     const errorChain = chainMock(null, { message: 'DB fail' })
 
     vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(errorChain),
+      from: vi.fn().mockImplementation((table: string) => {
+        if (table === 'company_members') return chainMock({ company_id: 'comp-1' })
+        if (table === 'companies') return chainMock({ base_currency: 'SEK' })
+        return errorChain
+      }),
     } as never)
 
     const { GET } = await import('@/app/api/v1/summary/route')

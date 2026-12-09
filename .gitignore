@@ -58,3 +58,6 @@ Amida — Business & Valuation Overview.pdf
 *.Valuation*.pdf
 
 supabase/.temp/
+
+# Local release databases, account fixtures, logs and build copies
+/.release-test/

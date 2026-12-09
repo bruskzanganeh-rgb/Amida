@@ -22,7 +22,7 @@ export async function POST(request: Request) {
     const cutoff = new Date(Date.now() - SESSION_TIMEOUT_MINUTES * 60 * 1000).toISOString()
 
     // Find active session (not ended, active within timeout)
-    const { data: activeSession } = await supabaseAdmin
+    const { data: activeSession, error: readError } = await supabaseAdmin
       .from('user_sessions')
       .select('id, last_active_at')
       .eq('user_id', user.id)
@@ -30,27 +30,31 @@ export async function POST(request: Request) {
       .gte('last_active_at', cutoff)
       .order('last_active_at', { ascending: false })
       .limit(1)
-      .single()
+      .maybeSingle()
+
+    if (readError) return NextResponse.json({ error: 'Session history unavailable' }, { status: 503 })
 
     if (activeSession) {
       // Update existing session
-      await supabaseAdmin
+      const saved = await supabaseAdmin
         .from('user_sessions')
         .update({ last_active_at: new Date().toISOString() })
-        .eq('id', activeSession.id)
+        .eq('id', activeSession.id).select('id').single()
+      if (saved.error || !saved.data?.id) return NextResponse.json({ error: 'Session update unconfirmed' }, { status: 503 })
 
       return NextResponse.json({ session_id: activeSession.id, status: 'updated' })
     }
 
     // End any stale sessions for this user
-    await supabaseAdmin
+    const stale = await supabaseAdmin
       .from('user_sessions')
       .update({ ended_at: new Date().toISOString() })
       .eq('user_id', user.id)
       .is('ended_at', null)
+    if (stale.error) return NextResponse.json({ error: 'Session update unconfirmed' }, { status: 503 })
 
     // Create new session
-    const { data: newSession } = await supabaseAdmin
+    const { data: newSession, error: insertError } = await supabaseAdmin
       .from('user_sessions')
       .insert({
         user_id: user.id,
@@ -60,9 +64,10 @@ export async function POST(request: Request) {
       .select('id')
       .single()
 
-    return NextResponse.json({ session_id: newSession?.id, status: 'created' })
+    if (insertError || !newSession?.id) return NextResponse.json({ error: 'Session creation unconfirmed' }, { status: 503 })
+    return NextResponse.json({ session_id: newSession.id, status: 'created' })
   } catch (err) {
     console.error('Heartbeat error:', err)
-    return NextResponse.json({ ok: true }, { status: 200 })
+    return NextResponse.json({ error: 'Session history unavailable' }, { status: 503 })
   }
 }

@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+vi.mock('@/lib/purchase-reservation', () => ({ purchaseReservation: vi.fn().mockResolvedValue(true), refreshStripeCheckout: vi.fn().mockResolvedValue(undefined) }))
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -53,10 +54,11 @@ function chainMock(data: unknown = null, error: unknown = null) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const chain: any = {}
   const thenFn = (resolve: (v: unknown) => void) => resolve(result)
-  const methods = ['select', 'insert', 'update', 'delete', 'eq', 'limit']
+  const methods = ['select', 'insert', 'update', 'delete', 'eq', 'limit', 'is']
   for (const m of methods) {
     chain[m] = vi.fn().mockReturnValue(chain)
   }
+  chain.maybeSingle = vi.fn().mockResolvedValue(result)
   chain.single = vi.fn().mockResolvedValue(result)
   chain.then = thenFn
   return chain
@@ -67,10 +69,14 @@ function chainMock(data: unknown = null, error: unknown = null) {
 // ---------------------------------------------------------------------------
 
 describe('POST /api/stripe/create-checkout', () => {
+  afterEach(() => vi.unstubAllEnvs())
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(rateLimit).mockReturnValue({ success: true, remaining: 5 })
     process.env.NEXT_PUBLIC_APP_URL = 'http://localhost:3000'
+    vi.stubEnv('STRIPE_PRO_MONTHLY_PRICE_ID', 'price_pro')
+    vi.stubEnv('STRIPE_TEAM_MONTHLY_PRICE_ID', 'price_team')
+    vi.mocked(createAdminClient).mockReturnValue({ from: vi.fn().mockReturnValue(chainMock({id:'saved'})) } as never)
   })
 
   it('returns 429 when rate limited', async () => {
@@ -124,6 +130,7 @@ describe('POST /api/stripe/create-checkout', () => {
     vi.mocked(getStripe).mockReturnValue({
       checkout: {
         sessions: {
+          list: vi.fn().mockResolvedValue({data:[]}),
           create: vi.fn().mockResolvedValue({ url: 'https://checkout.stripe.com/test' }),
         },
       },
@@ -137,6 +144,29 @@ describe('POST /api/stripe/create-checkout', () => {
     const res = await POST(req)
     const body = await res.json()
     expect(body.url).toBe('https://checkout.stripe.com/test')
+  })
+
+  it.each([false, true])('honors trial terms after checkout was opened (prior subscription: %s)', async (priorSubscription) => {
+    const client = mockAuthClient()
+    client.from.mockReturnValue(chainMock({ stripe_customer_id: 'cus_existing' }))
+    vi.mocked(createClient).mockResolvedValue(client as never)
+    vi.mocked(createCheckoutSchema.safeParse).mockReturnValue({
+      success: true, data: { priceId: 'price_pro', plan: 'pro', trial: true },
+    } as never)
+    const createSession = vi.fn().mockResolvedValue({ url: 'https://checkout.stripe.com/test' })
+    vi.mocked(getStripe).mockReturnValue({
+      subscriptions: { list: vi.fn().mockResolvedValue({ data: priorSubscription ? [{ id: 'previous' }] : [] }) },
+      checkout: { sessions: { list: vi.fn().mockResolvedValue({ data: [] }), create: createSession } },
+    } as never)
+    const { POST } = await import('@/app/api/stripe/create-checkout/route')
+    const response = await POST(new Request('http://localhost/api/stripe/create-checkout', { method: 'POST', body: '{}' }))
+    if (priorSubscription) {
+      expect(response.status).toBe(409)
+      expect(createSession).not.toHaveBeenCalled()
+    } else {
+      expect(response.status).toBe(200)
+      expect(createSession.mock.calls[0][0].subscription_data.trial_period_days).toBe(14)
+    }
   })
 
   it('creates Stripe customer when none exists', async () => {
@@ -160,6 +190,7 @@ describe('POST /api/stripe/create-checkout', () => {
       customers: { create: mockCustomersCreate },
       checkout: {
         sessions: {
+          list: vi.fn().mockResolvedValue({data:[]}),
           create: vi.fn().mockResolvedValue({ url: 'https://checkout.stripe.com/new' }),
         },
       },
@@ -173,17 +204,15 @@ describe('POST /api/stripe/create-checkout', () => {
     const res = await POST(req)
     const body = await res.json()
     expect(body.url).toBe('https://checkout.stripe.com/new')
-    expect(mockCustomersCreate).toHaveBeenCalled()
+    expect(mockCustomersCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ metadata: { user_id: 'user-1' } }),
+      { idempotencyKey: 'amida-customer-user-1' },
+    )
   })
 
   it('returns 403 for team plan when user is not owner', async () => {
     const client = mockAuthClient()
-    let callCount = 0
-    client.from.mockImplementation(() => {
-      callCount++
-      if (callCount === 1) return chainMock({ stripe_customer_id: 'cus_1' }) // subscription
-      return chainMock({ company_id: 'c1', role: 'member' }) // membership
-    })
+    client.from.mockReturnValue(chainMock({ company_id: 'c1', role: 'member' }))
     vi.mocked(createClient).mockResolvedValue(client as never)
     vi.mocked(createCheckoutSchema.safeParse).mockReturnValue({
       success: true,
@@ -204,220 +233,5 @@ describe('POST /api/stripe/create-checkout', () => {
 // 37. iap/validate POST
 // ---------------------------------------------------------------------------
 
-describe('POST /api/iap/validate', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    // Clear Apple env vars so dev mode fallback is used
-    delete process.env.APPLE_IAP_KEY_ID
-    delete process.env.APPLE_IAP_ISSUER_ID
-    delete process.env.APPLE_IAP_PRIVATE_KEY
-  })
-
-  it('returns 401 when not authenticated', async () => {
-    const client = mockAuthClient(null)
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const { POST } = await import('@/app/api/iap/validate/route')
-    const req = new Request('http://localhost/api/iap/validate', {
-      method: 'POST',
-      body: JSON.stringify({ transactionId: 'tx1', productId: 'amida_pro_monthly' }),
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(401)
-  })
-
-  it('returns 400 when transactionId or productId missing', async () => {
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const { POST } = await import('@/app/api/iap/validate/route')
-    const req = new Request('http://localhost/api/iap/validate', {
-      method: 'POST',
-      body: JSON.stringify({ transactionId: 'tx1' }),
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-  })
-
-  it('returns 400 for unknown product ID', async () => {
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const { POST } = await import('@/app/api/iap/validate/route')
-    const req = new Request('http://localhost/api/iap/validate', {
-      method: 'POST',
-      body: JSON.stringify({ transactionId: 'tx1', productId: 'invalid_product' }),
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-  })
-
-  it('validates IAP and updates subscription on happy path (dev mode)', async () => {
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const ch = chainMock()
-    ch.eq.mockResolvedValue({ error: null })
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(ch),
-    } as never)
-
-    const { POST } = await import('@/app/api/iap/validate/route')
-    const req = new Request('http://localhost/api/iap/validate', {
-      method: 'POST',
-      body: JSON.stringify({ transactionId: 'tx1', productId: 'amida_pro_monthly' }),
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.success).toBe(true)
-    expect(body.plan).toBe('pro')
-  })
-
-  it('handles team product IDs', async () => {
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const ch = chainMock()
-    ch.eq.mockResolvedValue({ error: null })
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(ch),
-    } as never)
-
-    const { POST } = await import('@/app/api/iap/validate/route')
-    const req = new Request('http://localhost/api/iap/validate', {
-      method: 'POST',
-      body: JSON.stringify({ transactionId: 'tx2', productId: 'amida_team_yearly' }),
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.success).toBe(true)
-    expect(body.plan).toBe('team')
-  })
-
-  it('validates with Apple API when credentials are configured', async () => {
-    // Set up Apple credentials - generate a real EC key for crypto.createSign
-    const crypto = await import('crypto')
-    const { privateKey } = crypto.generateKeyPairSync('ec', {
-      namedCurve: 'P-256',
-      privateKeyEncoding: { type: 'sec1', format: 'pem' },
-      publicKeyEncoding: { type: 'spki', format: 'pem' },
-    })
-
-    process.env.APPLE_IAP_KEY_ID = 'key123'
-    process.env.APPLE_IAP_ISSUER_ID = 'issuer123'
-    process.env.APPLE_IAP_PRIVATE_KEY = privateKey
-
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const ch = chainMock()
-    ch.eq.mockResolvedValue({ error: null })
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(ch),
-    } as never)
-
-    // Mock fetch for Apple API
-    const jwtPayload = Buffer.from(
-      JSON.stringify({
-        expiresDate: Date.now() + 30 * 24 * 60 * 60 * 1000,
-        originalTransactionId: 'orig_tx1',
-      }),
-    ).toString('base64url')
-    const fakeJWS = `header.${jwtPayload}.signature`
-
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ signedTransactionInfo: fakeJWS }),
-    } as never)
-
-    const { POST } = await import('@/app/api/iap/validate/route')
-    const req = new Request('http://localhost/api/iap/validate', {
-      method: 'POST',
-      body: JSON.stringify({ transactionId: 'tx3', productId: 'amida_pro_yearly' }),
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.success).toBe(true)
-    expect(body.plan).toBe('pro')
-  })
-
-  it('returns 400 when Apple API returns non-ok response', async () => {
-    const crypto = await import('crypto')
-    const { privateKey } = crypto.generateKeyPairSync('ec', {
-      namedCurve: 'P-256',
-      privateKeyEncoding: { type: 'sec1', format: 'pem' },
-      publicKeyEncoding: { type: 'spki', format: 'pem' },
-    })
-
-    process.env.APPLE_IAP_KEY_ID = 'key123'
-    process.env.APPLE_IAP_ISSUER_ID = 'issuer123'
-    process.env.APPLE_IAP_PRIVATE_KEY = privateKey
-
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 404,
-      text: () => Promise.resolve('Not found'),
-    } as never)
-
-    const { POST } = await import('@/app/api/iap/validate/route')
-    const req = new Request('http://localhost/api/iap/validate', {
-      method: 'POST',
-      body: JSON.stringify({ transactionId: 'tx4', productId: 'amida_pro_monthly' }),
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-    const body = await res.json()
-    expect(body.error).toBe('Invalid transaction')
-  })
-
-  it('returns 400 when Apple API returns no signedTransactionInfo', async () => {
-    const crypto = await import('crypto')
-    const { privateKey } = crypto.generateKeyPairSync('ec', {
-      namedCurve: 'P-256',
-      privateKeyEncoding: { type: 'sec1', format: 'pem' },
-      publicKeyEncoding: { type: 'spki', format: 'pem' },
-    })
-
-    process.env.APPLE_IAP_KEY_ID = 'key123'
-    process.env.APPLE_IAP_ISSUER_ID = 'issuer123'
-    process.env.APPLE_IAP_PRIVATE_KEY = privateKey
-
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({}),
-    } as never)
-
-    const { POST } = await import('@/app/api/iap/validate/route')
-    const req = new Request('http://localhost/api/iap/validate', {
-      method: 'POST',
-      body: JSON.stringify({ transactionId: 'tx5', productId: 'amida_pro_monthly' }),
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-    const body = await res.json()
-    expect(body.error).toBe('Invalid transaction')
-  })
-
-  it('returns 500 when an unexpected error occurs', async () => {
-    const client = mockAuthClient()
-    // Make request.json() throw
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const { POST } = await import('@/app/api/iap/validate/route')
-    // Send invalid JSON
-    const req = new Request('http://localhost/api/iap/validate', {
-      method: 'POST',
-      body: 'not-json',
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(500)
-    const body = await res.json()
-    expect(body.error).toBe('Internal server error')
-  })
-})
+// Apple purchase scenarios now live in apple-iap-routes.test.ts and
+// apple-iap-verification.test.ts; no development-mode verification bypass.

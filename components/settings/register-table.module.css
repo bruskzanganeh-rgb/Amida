@@ -1,0 +1,28 @@
+/* Preserve one set of fields and direct actions at every width. */
+.registerTable { table-layout: fixed; }
+.registerTable [data-field="name"],
+.registerTable [data-field="translation"] { white-space: normal; overflow-wrap: anywhere; }
+.registerTable [data-field="color"] > div { display: inline-block; vertical-align: middle; }
+.mobileLabel { display: none; }
+@media (min-width: 768px) {
+  .registerTable[data-register="roles"] th:first-child { width: 4rem; }
+  .registerTable[data-register="roles"] th:last-child { width: 13rem; }
+  .registerTable[data-register="types"] th:last-child { width: 8rem; }
+  .registerTable[data-register="types"] th:nth-last-child(2) { width: 4rem; }
+  .registerTable[data-register="types"] th:nth-last-child(3) { width: 6rem; }
+}
+@media (max-width: 767px) {
+  .registerTable, .registerTable > tbody { display: block; }
+  .registerTable > thead { display: none; }
+  .registerTable > tbody > tr { display: grid; grid-template-columns: 1fr auto; gap: .25rem .75rem; padding: .75rem 0; }
+  .registerTable > tbody > tr > td { display: block; padding: .25rem 0; min-width: 0; }
+  .registerTable[data-register="types"] [data-field="name"],
+  .registerTable [data-field="translation"],
+  .registerTable [data-field="actions"] { grid-column: 1 / -1; }
+  .registerTable[data-register="roles"] > tbody > tr { grid-template-columns: auto 1fr; }
+  .registerTable[data-register="types"] > tbody > tr { grid-template-columns: 1fr auto auto; align-items: center; }
+  .registerTable[data-register="types"] [data-field="actions"] { grid-column: auto; }
+  .registerTable [data-field="actions"] > div { flex-wrap: wrap; }
+  .registerTable [data-field="actions"] button { min-width: 44px; min-height: 44px; }
+  .mobileLabel { display: inline; color: var(--muted-foreground); font-size: .875em; }
+}

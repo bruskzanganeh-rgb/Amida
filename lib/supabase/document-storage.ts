@@ -1,3 +1,4 @@
+import { checkUploadCapacity } from '@/lib/storage-capacity'
 import { createClient } from './client'
 
 export type DocumentCategory =
@@ -37,13 +38,7 @@ export async function uploadCompanyDocument(
   description?: string,
   documentDate?: string,
 ): Promise<CompanyDocument> {
-  const quotaRes = await fetch('/api/storage/quota')
-  if (quotaRes.ok) {
-    const quota = await quotaRes.json()
-    if (quota.usedBytes >= quota.limitBytes) {
-      throw new Error('STORAGE_QUOTA_EXCEEDED')
-    }
-  }
+  await checkUploadCapacity(file.size)
 
   const supabase = createClient()
 
@@ -83,20 +78,28 @@ export async function uploadCompanyDocument(
   return data as CompanyDocument
 }
 
-export async function deleteCompanyDocument(id: string, filePath: string): Promise<void> {
+export class DocumentDeleteError extends Error {
+  constructor(public readonly stage: 'file' | 'record') {
+    super(`Document deletion failed: ${stage}`)
+  }
+}
+
+export async function deleteCompanyDocument(id: string): Promise<void> {
   const supabase = createClient()
+  // Resolve the current path through RLS, not a possibly stale list entry.
+  const { data: document, error: readError } = await supabase
+    .from('company_documents').select('file_path').eq('id', id).single()
+  if (readError || !document) throw new Error('Document unavailable')
 
-  const { error: storageError } = await supabase.storage.from('company-documents').remove([filePath])
+  const { error: storageError } = await supabase.storage.from('company-documents').remove([document.file_path])
+  // Keep the record so failed file deletion remains visible and retryable.
+  if (storageError) throw new DocumentDeleteError('file')
 
-  if (storageError) {
-    console.error('Storage delete error:', storageError)
-  }
-
-  const { error } = await supabase.from('company_documents').delete().eq('id', id)
-
-  if (error) {
-    throw new Error('Kunde inte ta bort dokument')
-  }
+  const { data: deleted, error } = await supabase.from('company_documents')
+    .delete().eq('id', id).eq('file_path', document.file_path).select('id').single()
+  // A denied/no-op delete must not be reported as success. Storage removal is
+  // idempotent, so repeating the action can finish a failed record deletion.
+  if (error || !deleted) throw new DocumentDeleteError('record')
 }
 
 export async function getCompanyDocuments(category?: DocumentCategory): Promise<CompanyDocument[]> {
@@ -121,10 +124,10 @@ export async function getCompanyDocuments(category?: DocumentCategory): Promise<
   return data as CompanyDocument[]
 }
 
-export async function getDocumentSignedUrl(filePath: string): Promise<string | null> {
+export async function getDocumentSignedUrl(filePath: string, downloadName?: string): Promise<string | null> {
   const supabase = createClient()
 
-  const { data, error } = await supabase.storage.from('company-documents').createSignedUrl(filePath, 3600)
+  const { data, error } = await supabase.storage.from('company-documents').createSignedUrl(filePath, 3600, downloadName ? { download: downloadName } : undefined)
 
   if (error) {
     console.error('Signed URL error:', error)

@@ -4,13 +4,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 // Mocks — must be declared before imports that reference the mocked modules
 // ---------------------------------------------------------------------------
 
+const mockFinish = vi.hoisted(()=>vi.fn())
+vi.mock('@/lib/business-owner-cutover',()=>({finishOwnerPayment:mockFinish}))
+const mockSetupRetrieve = vi.fn()
 const mockConstructEvent = vi.fn()
 const mockSubscriptionsRetrieve = vi.fn()
+const mockSubscriptionsList = vi.fn()
 
 vi.mock('@/lib/stripe', () => ({
   getStripe: vi.fn(() => ({
+    setupIntents: { retrieve: mockSetupRetrieve },
     webhooks: { constructEvent: mockConstructEvent },
-    subscriptions: { retrieve: mockSubscriptionsRetrieve },
+    subscriptions: { retrieve: mockSubscriptionsRetrieve, list: mockSubscriptionsList },
   })),
   getPlanFromPriceId: vi.fn((priceId: string | undefined | null) => (priceId?.includes('team') ? 'team' : 'pro')),
 }))
@@ -54,11 +59,15 @@ function createMockRequest(body: string): Request {
  * Creates a fluent Supabase chain mock that supports
  * `.from(t).select(...).eq(...).single()` and `.from(t).update(...).eq(...)`
  */
-function createChainMock(returnData: unknown = null) {
+function createChainMock(returnData: unknown = { id: 'saved', company_id: 'comp-1' }) {
+  if (returnData && typeof returnData === 'object') returnData = {updated_at:'2026-12-04T10:00:00Z', ...returnData}
   const chain: Record<string, ReturnType<typeof vi.fn>> = {
     select: vi.fn().mockReturnThis(),
     update: vi.fn().mockReturnThis(),
     eq: vi.fn().mockReturnThis(),
+    is: vi.fn().mockReturnThis(),
+    lte: vi.fn().mockReturnThis(),
+    maybeSingle: vi.fn().mockResolvedValue({data:returnData}),
     single: vi.fn().mockResolvedValue({ data: returnData }),
   }
   return chain
@@ -68,7 +77,9 @@ function createChainMock(returnData: unknown = null) {
  * Builds a minimal Stripe Event object for `constructEvent` to return.
  */
 function makeEvent(type: string, data: Record<string, unknown>) {
-  return { type, data: { object: data } }
+  const object = { id: 'sub_current', customer: 'cus_expected', ...data }
+  if (type === 'customer.subscription.updated') mockSubscriptionsRetrieve.mockResolvedValueOnce(object)
+  return { type, created: 1700000000, data: { object } }
 }
 
 // ---------------------------------------------------------------------------
@@ -76,8 +87,22 @@ function makeEvent(type: string, data: Record<string, unknown>) {
 // ---------------------------------------------------------------------------
 
 describe('POST /api/stripe/webhook', () => {
+  it('records a confirmed successor card without changing the owner or subscription', async () => {
+    const meta = {purpose:'business_owner_handover',offer_id:'offer',successor_id:'successor'}
+    mockConstructEvent.mockReturnValue(makeEvent('checkout.session.completed',{mode:'setup',setup_intent:'seti_1',metadata:meta}))
+    mockSetupRetrieve.mockResolvedValue({id:'seti_1',status:'succeeded',customer:'cus_expected',usage:'off_session',payment_method:'pm_new',metadata:meta})
+    const update = {...createChainMock(),not:vi.fn().mockReturnThis(),gt:vi.fn().mockReturnThis()}
+    mockFrom.mockReturnValue(update)
+    expect((await POST(createMockRequest('{}'))).status).toBe(200)
+    expect(mockFrom.mock.calls).toEqual([['business_owner_offers']])
+    expect(update.update).toHaveBeenCalledWith(expect.objectContaining({payment_method_id:'pm_new'}))
+    expect(update.is).toHaveBeenCalledWith('payment_confirmed_at',null)
+    expect(mockFinish).toHaveBeenCalledWith(expect.anything(),expect.anything(),'offer','seti_1')
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
+    mockSubscriptionsRetrieve.mockReset()
     process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test'
   })
 
@@ -125,8 +150,9 @@ describe('POST /api/stripe/webhook', () => {
       }),
     )
 
-    mockSubscriptionsRetrieve.mockResolvedValueOnce({
-      items: { data: [{ price: { id: 'price_pro_monthly' } }] },
+    mockSubscriptionsRetrieve.mockResolvedValueOnce({ customer: 'cus_expected',
+      status: 'active',
+      items: { data: [{ price: { id: 'price_pro_monthly' }, current_period_start: 1700000000, current_period_end: 1702592000 }] },
       start_date: 1700000000,
       ended_at: null,
     })
@@ -163,8 +189,9 @@ describe('POST /api/stripe/webhook', () => {
       }),
     )
 
-    mockSubscriptionsRetrieve.mockResolvedValueOnce({
-      items: { data: [{ price: { id: 'price_team_monthly' } }] },
+    mockSubscriptionsRetrieve.mockResolvedValueOnce({ customer: 'cus_expected',
+      status: 'active',
+      items: { data: [{ price: { id: 'price_team_monthly' }, current_period_start: 1700000000, current_period_end: 1702592000 }] },
       start_date: 1700000000,
       ended_at: 1702592000,
     })
@@ -207,7 +234,7 @@ describe('POST /api/stripe/webhook', () => {
   // -----------------------------------------------------------------------
   it('handles customer.subscription.updated and updates plan', async () => {
     // First call: lookup by stripe_customer_id → returns user_id
-    const lookupChain = createChainMock({ user_id: 'user-3' })
+    const lookupChain = createChainMock({ user_id: 'user-3', stripe_subscription_id: 'sub_current' })
     // Second call: lookup current plan/pending_plan
     const currentSubChain = createChainMock({ plan: 'free', pending_plan: null })
     // Third call: the actual update
@@ -225,7 +252,7 @@ describe('POST /api/stripe/webhook', () => {
       makeEvent('customer.subscription.updated', {
         customer: 'cus_123',
         status: 'active',
-        items: { data: [{ price: { id: 'price_pro_monthly' } }] },
+        items: { data: [{ price: { id: 'price_pro_monthly' }, current_period_start: 1700000000, current_period_end: 1702592000 }] },
         start_date: 1700000000,
         ended_at: null,
         cancel_at_period_end: false,
@@ -236,7 +263,7 @@ describe('POST /api/stripe/webhook', () => {
     const res = await POST(req)
 
     expect(res).toEqual(expect.objectContaining({ data: { received: true }, status: 200 }))
-    expect(lookupChain.select).toHaveBeenCalledWith('user_id')
+    expect(lookupChain.select).toHaveBeenCalledWith('user_id, stripe_subscription_id, updated_at')
     expect(lookupChain.eq).toHaveBeenCalledWith('stripe_customer_id', 'cus_123')
     expect(updateChain.update).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -254,7 +281,7 @@ describe('POST /api/stripe/webhook', () => {
   // 7. customer.subscription.updated with cancel_at_period_end
   // -----------------------------------------------------------------------
   it('preserves cancel_at_period_end flag on subscription update', async () => {
-    const lookupChain = createChainMock({ user_id: 'user-4' })
+    const lookupChain = createChainMock({ user_id: 'user-4', stripe_subscription_id: 'sub_current' })
     const currentSubChain = createChainMock({ plan: 'pro', pending_plan: null })
     const updateChain = createChainMock()
 
@@ -270,7 +297,7 @@ describe('POST /api/stripe/webhook', () => {
       makeEvent('customer.subscription.updated', {
         customer: 'cus_444',
         status: 'active',
-        items: { data: [{ price: { id: 'price_pro_yearly' } }] },
+        items: { data: [{ price: { id: 'price_pro_yearly' }, current_period_start: 1700000000, current_period_end: 1731536000 }] },
         start_date: 1700000000,
         ended_at: null,
         cancel_at_period_end: true,
@@ -293,7 +320,7 @@ describe('POST /api/stripe/webhook', () => {
   // -----------------------------------------------------------------------
   it('handles customer.subscription.deleted and resets to free/canceled', async () => {
     // First call: lookup by stripe_customer_id
-    const lookupChain = createChainMock({ user_id: 'user-5' })
+    const lookupChain = createChainMock({ user_id: 'user-5', stripe_subscription_id: 'sub_current' })
     // Second call: the update
     const updateChain = createChainMock()
 
@@ -314,11 +341,12 @@ describe('POST /api/stripe/webhook', () => {
     const res = await POST(req)
 
     expect(res).toEqual(expect.objectContaining({ data: { received: true }, status: 200 }))
-    expect(lookupChain.select).toHaveBeenCalledWith('user_id')
+    expect(lookupChain.select).toHaveBeenCalledWith('user_id, stripe_subscription_id, updated_at')
     expect(lookupChain.eq).toHaveBeenCalledWith('stripe_customer_id', 'cus_555')
     expect(updateChain.update).toHaveBeenCalledWith({
       plan: 'free',
       status: 'canceled',
+      stripe_event_created: 1700000000,
       stripe_subscription_id: null,
       stripe_price_id: null,
       cancel_at_period_end: false,
@@ -360,4 +388,90 @@ describe('POST /api/stripe/webhook', () => {
     expect(res).toEqual(expect.objectContaining({ data: { received: true }, status: 200 }))
     expect(mockFrom).not.toHaveBeenCalled()
   })
+  it.each([{ data: null, error: null }, { data: null, error: { message: 'write failed' } }])('returns 500 for an unconfirmed database write', async result => {
+    const chain = createChainMock()
+    chain.maybeSingle.mockResolvedValue(result)
+    mockFrom.mockReturnValue(chain)
+    mockConstructEvent.mockReturnValueOnce(makeEvent('checkout.session.completed', {
+      metadata: { user_id: 'user-1', plan: 'pro' }, subscription: 'sub_123',
+    }))
+    mockSubscriptionsRetrieve.mockResolvedValueOnce({ customer: 'cus_expected', status: 'active', items: { data: [{
+      price: { id: 'price_pro_monthly' }, current_period_start: 1700000000, current_period_end: 1702592000,
+    }] } })
+    expect(await POST(createMockRequest('{}'))).toEqual(expect.objectContaining({ status: 500 }))
+  })
+  it('uses the billing period rather than subscription start/end and preserves trial status', async () => {
+    const chain = createChainMock(); mockFrom.mockReturnValue(chain)
+    mockConstructEvent.mockReturnValueOnce(makeEvent('checkout.session.completed', {
+      metadata: { user_id: 'user-1', plan: 'pro' }, subscription: 'sub_123',
+    }))
+    mockSubscriptionsRetrieve.mockResolvedValueOnce({ customer: 'cus_expected', status: 'trialing', start_date: 1600000000, ended_at: null,
+      items: { data: [{ price: { id: 'price_pro_monthly' }, current_period_start: 1700000000, current_period_end: 1702592000 }] } })
+    expect(await POST(createMockRequest('{}'))).toEqual(expect.objectContaining({ status: 200 }))
+    expect(chain.update).toHaveBeenCalledWith(expect.objectContaining({status:'trialing',
+      current_period_start: new Date(1700000000*1000).toISOString(), current_period_end: new Date(1702592000*1000).toISOString()}))
+  })
+
+  it.each(['customer.subscription.deleted', 'customer.subscription.updated'])('ignores stale %s for another subscription', async type => {
+    const chain = createChainMock({ user_id:'user-1', stripe_subscription_id:'sub_new' })
+    mockFrom.mockReturnValue(chain)
+    mockConstructEvent.mockReturnValueOnce(makeEvent(type,{id:'sub_old',customer:'cus_expected'}))
+    expect(await POST(createMockRequest('{}'))).toEqual(expect.objectContaining({status:200}))
+    expect(chain.update).not.toHaveBeenCalled()
+  })
+  it('rejects a checkout whose retrieved subscription belongs to a different customer', async () => {
+    const chain = createChainMock(); mockFrom.mockReturnValue(chain)
+    mockConstructEvent.mockReturnValueOnce(makeEvent('checkout.session.completed',{
+      metadata:{user_id:'user-1',plan:'pro'},subscription:'sub_123',customer:'cus_expected'}))
+    mockSubscriptionsRetrieve.mockResolvedValueOnce({customer:'cus_other'})
+    expect(await POST(createMockRequest('{}'))).toEqual(expect.objectContaining({status:500}))
+    expect(chain.update).not.toHaveBeenCalled()
+  })
+
+  it('uses current Stripe state when an old same-second snapshot arrives', async () => {
+    const lookup = createChainMock({user_id:'user-1',stripe_subscription_id:'sub_current'})
+    const current = createChainMock({plan:'pro',pending_plan:null})
+    const write = createChainMock()
+    mockFrom.mockReturnValueOnce(lookup).mockReturnValueOnce(current).mockReturnValueOnce(write)
+    mockConstructEvent.mockReturnValueOnce(makeEvent('customer.subscription.updated',{
+      customer:'cus_expected',status:'active',items:{data:[{price:{id:'price_pro_monthly'}}]},
+    }))
+    mockSubscriptionsRetrieve.mockReset()
+    mockSubscriptionsRetrieve.mockResolvedValueOnce({id:'sub_current',customer:'cus_expected',status:'unpaid',
+      items:{data:[{price:{id:'price_pro_monthly'},current_period_start:1700000000,current_period_end:1702592000}]}})
+    expect(await POST(createMockRequest('{}'))).toEqual(expect.objectContaining({status:200}))
+    expect(write.update).toHaveBeenCalledWith(expect.objectContaining({plan:'free',status:'past_due'}))
+  })
+
+  it('does not restore paid access from a delayed checkout after cancellation', async () => {
+    const chain=createChainMock();mockFrom.mockReturnValue(chain)
+    mockConstructEvent.mockReturnValueOnce(makeEvent('checkout.session.completed',{
+      metadata:{user_id:'user-1'},subscription:'sub_123'}))
+    mockSubscriptionsRetrieve.mockResolvedValueOnce({customer:'cus_expected',status:'canceled',
+      items:{data:[{price:{id:'price_pro_monthly'},current_period_start:1700000000,current_period_end:1702592000}]}})
+    expect(await POST(createMockRequest('{}'))).toEqual(expect.objectContaining({status:200}))
+    expect(chain.update).toHaveBeenCalledWith(expect.objectContaining({plan:'free',status:'canceled'}))
+    expect(chain.eq).toHaveBeenCalledWith('updated_at','2026-12-04T10:00:00Z')
+  })
+
+  it.each([
+    {trackedCreated:200,incomingCreated:100,status:'active',expected:200,write:false},
+    {trackedCreated:100,incomingCreated:200,status:'canceled',expected:200,write:true},
+    {trackedCreated:100,incomingCreated:200,status:'active',expected:500,write:false},
+    {trackedCreated:100,incomingCreated:100,status:'canceled',expected:200,write:true},
+    {trackedCreated:100,incomingCreated:100,status:'canceled',multiple:true,expected:500,write:false},
+    {trackedCreated:100,incomingCreated:100,status:'active',incomingStatus:'canceled',expected:200,write:false},
+    {trackedCreated:100,incomingCreated:100,status:'active',expected:500,write:false},
+  ])('handles replaced checkout identity: %j',async c=>{
+    mockSubscriptionsList.mockReturnValue(c.multiple ? [{id:'sub_incoming'},{id:'other'}] : [{id:'sub_incoming'}])
+    const chain=createChainMock({stripe_subscription_id:'sub_tracked'});mockFrom.mockReturnValue(chain)
+    mockConstructEvent.mockReturnValueOnce(makeEvent('checkout.session.completed',{metadata:{user_id:'user-1'},subscription:'sub_incoming'}))
+    mockSubscriptionsRetrieve.mockResolvedValueOnce({customer:'cus_expected',created:c.incomingCreated,status:c.incomingStatus ?? 'active',
+      items:{data:[{price:{id:'price_pro_monthly'},current_period_start:1700000000,current_period_end:1702592000}]}})
+      .mockResolvedValueOnce({customer:'cus_expected',created:c.trackedCreated,status:c.status})
+    expect(await POST(createMockRequest('{}'))).toEqual(expect.objectContaining({status:c.expected}))
+    if(c.write) expect(chain.update).toHaveBeenCalledWith(expect.objectContaining({stripe_subscription_id:'sub_incoming'}))
+    else expect(chain.update).not.toHaveBeenCalled()
+  })
+
 })

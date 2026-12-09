@@ -110,29 +110,13 @@ function displayIp(ip: string | null): string | null {
 }
 
 function getDateRange(preset: string): { from: string; to: string } {
-  const now = new Date()
-  const to = now.toISOString().split('T')[0]
-
-  switch (preset) {
-    case 'today':
-      return { from: to, to }
-    case '7d': {
-      const d = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)
-      return { from: d.toISOString().split('T')[0], to }
-    }
-    case '30d': {
-      const d = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
-      return { from: d.toISOString().split('T')[0], to }
-    }
-    case '90d': {
-      const d = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000)
-      return { from: d.toISOString().split('T')[0], to }
-    }
-    case 'all':
-      return { from: '', to: '' }
-    default:
-      return { from: '', to: '' }
-  }
+  const days = { today: 1, '7d': 7, '30d': 30, '90d': 90 }[preset]
+  if (!days) return { from: '', to: '' }
+  const end = new Date()
+  end.setHours(24, 0, 0, 0)
+  const start = new Date(end)
+  start.setDate(start.getDate() - days)
+  return { from: start.toISOString(), to: end.toISOString() }
 }
 
 export function SessionsTab({ users }: Props) {
@@ -175,7 +159,7 @@ export function SessionsTab({ users }: Props) {
       const params = new URLSearchParams({ page: String(page), limit: '50' })
       if (filterUser) params.set('user_id', filterUser)
       if (dateRange.from) params.set('from', dateRange.from)
-      if (dateRange.to) params.set('to', dateRange.to)
+      if (dateRange.to) params.set('before', dateRange.to)
 
       const res = await fetch(`/api/admin/sessions?${params}`)
       if (res.ok) {

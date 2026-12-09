@@ -1,0 +1,7 @@
+@media (max-width:767px) {
+ .dialog input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]),
+ .dialog button:not([role="checkbox"]) { min-height:44px; }
+ .dialog label:has(> [role="checkbox"]) { min-height:44px; }
+ .dialog [data-slot="dialog-close"] { width:44px; display:grid; place-items:center; top:4px; right:4px; }
+ .dialog input:not([type="checkbox"]), .dialog textarea, .dialog button[role="combobox"] { font-size:16px; }
+}

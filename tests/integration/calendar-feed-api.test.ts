@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll } from 'vitest'
 import { getAdminClient, TEST_OWNER_ID } from './helpers'
 
-const BASE_URL = 'http://localhost:3000'
+import {BASE_URL} from './local-config'
 let calendarToken: string | null = null
 
 beforeAll(async () => {
@@ -28,10 +28,7 @@ describe('GET /api/calendar/feed', () => {
   })
 
   it('returns valid iCalendar with correct token', async () => {
-    if (!calendarToken) {
-      console.warn('No calendar token found for test owner — skipping')
-      return
-    }
+    expect(calendarToken).toBeTruthy()
 
     const res = await fetch(`${BASE_URL}/api/calendar/feed?user=${TEST_OWNER_ID}&token=${calendarToken}`)
     expect(res.status).toBe(200)
@@ -43,7 +40,7 @@ describe('GET /api/calendar/feed', () => {
   })
 
   it('content-type is text/calendar', async () => {
-    if (!calendarToken) return
+    expect(calendarToken).toBeTruthy()
 
     const res = await fetch(`${BASE_URL}/api/calendar/feed?user=${TEST_OWNER_ID}&token=${calendarToken}`)
     const contentType = res.headers.get('content-type')

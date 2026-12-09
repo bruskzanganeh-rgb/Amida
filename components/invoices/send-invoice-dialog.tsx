@@ -1,8 +1,11 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslations } from 'next-intl'
+import { categoryLabel } from '@/lib/expenses/categories'
 import { createClient } from '@/lib/supabase/client'
+import { MailReviewNotice } from './mail-review-notice'
+import { useMailRequest } from '@/lib/invoices/use-mail-request'
 import { readJsonSafe } from '@/lib/http'
 import {
   Dialog,
@@ -25,7 +28,7 @@ import { useDateLocale } from '@/lib/hooks/use-date-locale'
 import { useFormatLocale } from '@/lib/hooks/use-format-locale'
 import { getSignedUrl, type GigAttachment } from '@/lib/supabase/storage'
 import { useCompany } from '@/lib/hooks/use-company'
-import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
+import { currencyTotals } from '@/lib/currency/totals'
 import { invoiceEmail, emailLang } from '@/lib/invoice-email-templates'
 
 type Expense = {
@@ -62,11 +65,14 @@ type SendInvoiceDialogProps = {
 export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: SendInvoiceDialogProps) {
   const t = useTranslations('invoice')
   const tc = useTranslations('common')
-  const tToast = useTranslations('toast')
+  const te = useTranslations('expense')
   const dateLocale = useDateLocale()
   const formatLocale = useFormatLocale()
   const { company } = useCompany()
-  const { symbol: baseCurrencySymbol } = useBaseCurrency()
+  const attachmentRequest = useRef(0)
+  const invalidateAttachments = useCallback(() => { attachmentRequest.current++ }, [])
+  const [attachmentsFor, setAttachmentsFor] = useState<string | null>(null)
+  const [attachmentError, setAttachmentError] = useState(false)
   const [loading, setLoading] = useState(false)
   const [sending, setSending] = useState(false)
   const [receipts, setReceipts] = useState<Expense[]>([])
@@ -76,6 +82,7 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
   const [email, setEmail] = useState('')
   const [subject, setSubject] = useState('')
   const [message, setMessage] = useState('')
+  const mailRequest = useMailRequest(open,invoice?.id,'invoice')
   const supabase = createClient()
 
   useEffect(() => {
@@ -95,65 +102,44 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
       setSelectedReceipts([]) // Reset selection
       setSelectedDocs([])
     }
+    return invalidateAttachments
     // eslint-disable-next-line react-hooks/exhaustive-deps -- loadAttachments uses invoice (already in deps)
-  }, [open, invoice, company])
+  }, [open, invoice, company, invalidateAttachments])
 
   async function loadAttachments() {
-    if (!invoice) {
-      setReceipts([])
-      setInvoiceDocs([])
-      return
-    }
-
+    const request = ++attachmentRequest.current
+    setReceipts([])
+    setInvoiceDocs([])
+    setSelectedReceipts([])
+    setSelectedDocs([])
+    setAttachmentsFor(null)
+    setAttachmentError(false)
+    if (!invoice) return
     setLoading(true)
-
-    // Get all linked gig IDs from junction table
-    const { data: linkedGigs } = await supabase.from('invoice_gigs').select('gig_id').eq('invoice_id', invoice.id)
-    const gigIds = (linkedGigs || []).map((g: { gig_id: string }) => g.gig_id)
-
-    // Also check legacy gig_id
-    if (invoice.gig_id && !gigIds.includes(invoice.gig_id)) {
-      gigIds.push(invoice.gig_id)
+    try {
+      const { data: linkedGigs, error } = await supabase.from('invoice_gigs').select('gig_id').eq('invoice_id', invoice.id)
+      if (request !== attachmentRequest.current) return
+      if (error) throw error
+      const gigIds = (linkedGigs || []).map((g: { gig_id: string }) => g.gig_id)
+      if (invoice.gig_id && !gigIds.includes(invoice.gig_id)) gigIds.push(invoice.gig_id)
+      if (gigIds.length) {
+        const [expenses, documents] = await Promise.all([
+          supabase.from('expenses').select('id, date, supplier, amount, currency, amount_base, category, attachment_url')
+            .in('gig_id', gigIds).not('attachment_url', 'is', null).order('date', { ascending: false }),
+          supabase.from('gig_attachments').select('*').in('gig_id', gigIds).eq('category', 'invoice_doc')
+            .order('uploaded_at', { ascending: false }),
+        ])
+        if (request !== attachmentRequest.current) return
+        if (expenses.error || documents.error) throw expenses.error || documents.error
+        setReceipts(expenses.data || [])
+        setInvoiceDocs((documents.data || []) as unknown as InvoiceDoc[])
+      }
+      setAttachmentsFor(invoice.id)
+    } catch {
+      if (request === attachmentRequest.current) setAttachmentError(true)
+    } finally {
+      if (request === attachmentRequest.current) setLoading(false)
     }
-
-    if (gigIds.length === 0) {
-      setReceipts([])
-      setInvoiceDocs([])
-      setLoading(false)
-      return
-    }
-
-    // Load receipts (expenses with attachments) from all linked gigs
-    const { data: receiptsData, error: receiptsError } = await supabase
-      .from('expenses')
-      .select('id, date, supplier, amount, currency, amount_base, category, attachment_url')
-      .in('gig_id', gigIds)
-      .not('attachment_url', 'is', null)
-      .order('date', { ascending: false })
-
-    if (receiptsError) {
-      console.error('Error loading receipts:', receiptsError)
-      toast.error(tToast('attachmentLoadError'))
-    } else {
-      setReceipts(receiptsData || [])
-    }
-
-    // Load invoice documents from all linked gigs
-    const { data: docsData, error: docsError } = await supabase
-      .from('gig_attachments')
-      .select('*')
-      .in('gig_id', gigIds)
-      .eq('category', 'invoice_doc')
-      .order('uploaded_at', { ascending: false })
-
-    if (docsError) {
-      console.error('Error loading invoice docs:', docsError)
-      toast.error(tToast('attachmentLoadError'))
-    } else {
-      setInvoiceDocs((docsData || []) as unknown as InvoiceDoc[])
-    }
-
-    setLoading(false)
   }
 
   function toggleReceipt(receiptId: string) {
@@ -183,12 +169,15 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
   }
 
   async function handleSend() {
-    if (!invoice || !email) {
+    if (!invoice || (!email && !mailRequest.pending)) {
       toast.warning(t('enterEmail'))
       return
     }
 
+    if (!mailRequest.ready || sending || (!mailRequest.pending && (loading || attachmentError || attachmentsFor !== invoice.id))) return
     setSending(true)
+    let awaitingDelivery = false
+    let identity: {requestId:string;resume:boolean} | null = null
     try {
       // Get selected receipt URLs
       const receiptUrls = receipts
@@ -198,19 +187,21 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
 
       // Get signed URLs for selected invoice documents
       const docUrls: string[] = []
-      for (const doc of invoiceDocs.filter((d) => selectedDocs.includes(d.id))) {
+      for (const doc of (mailRequest.pending ? [] : invoiceDocs).filter((d) => selectedDocs.includes(d.id))) {
         const signedUrl = await getSignedUrl(doc.file_path)
-        if (signedUrl) {
-          docUrls.push(signedUrl)
-        }
+        if (!signedUrl) throw new Error(t('attachmentLoadFailed'))
+        docUrls.push(signedUrl)
       }
 
       const attachmentUrls = [...receiptUrls, ...docUrls]
 
+      identity = mailRequest.begin()
+      awaitingDelivery = true
       const response = await fetch('/api/invoices/send-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          ...identity,
           invoiceId: invoice.id,
           to: email,
           subject,
@@ -219,28 +210,46 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
         }),
       })
 
-      const result = await readJsonSafe<{ error?: string }>(response)
+      const result = await readJsonSafe<{ success?: boolean; error?: string; deliveryState?: string; deliveryUnknown?: boolean; archivePending?: boolean; notStarted?: boolean; invoiceUpdatePending?: boolean }>(response)
+
+      if (result?.deliveryState === "needs_review") {
+        awaitingDelivery = false
+        mailRequest.markReview(identity.requestId)
+        return
+      }
+      if (!result || result.deliveryUnknown || (response.ok && result.success !== true)) {
+        toast.warning(t('deliveryUnknown'), { duration: 20000 })
+        onOpenChange(false)
+        return
+      }
+      awaitingDelivery = false
 
       if (!response.ok || !result) {
+        // An unavailable journal or rate-limited retry must retain its identity.
+        if (result?.notStarted || (!identity.resume && [400,403].includes(response.status))) mailRequest.clear(identity.requestId)
         throw new Error(result?.error || t('couldNotSendEmail'))
       }
 
-      toast.success(t('invoiceSent'))
+      if (!result.archivePending && !result.invoiceUpdatePending) mailRequest.clear(identity.requestId)
+      if (result.archivePending) toast.warning(t('archivePending'), { duration: 12000 })
+      else if (result.invoiceUpdatePending) toast.warning(t('invoiceSentStatusPending'), { duration: 12000 })
+      else toast.success(t('invoiceSent'))
       onSuccess()
       onOpenChange(false)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('errorOccurred'))
+      if (awaitingDelivery) {
+        toast.warning(t('deliveryUnknown'), { duration: 20000 })
+        onOpenChange(false)
+      } else toast.error(err instanceof Error ? err.message : t('errorOccurred'))
     } finally {
       setSending(false)
     }
   }
 
-  const selectedTotal = receipts
-    .filter((r) => selectedReceipts.includes(r.id))
-    .reduce((sum, r) => sum + (r.amount_base || r.amount), 0)
+  const selectedTotals = currencyTotals(receipts.filter((r) => selectedReceipts.includes(r.id)))
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => { if (!sending) onOpenChange(next) }}>
       <DialogContent className="sm:max-w-[600px] max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -250,12 +259,22 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
           <DialogDescription>{t('sendViaEmailDesc')}</DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 py-4">
+        {mailRequest.error && <p role="alert">{t('requestStorageUnavailable')}</p>}
+        {mailRequest.reviewId && <MailReviewNotice requestId={mailRequest.reviewId} />}
+        {mailRequest.pending && !mailRequest.reviewId && <p role="status" className="rounded-lg border p-4 text-sm">{t('previousSendPending')}</p>}
+        <fieldset hidden={mailRequest.pending} disabled={sending} className="space-y-4 py-4">
+          {attachmentError && (
+            <div role="alert" className="space-y-2 rounded-lg border p-3">
+              <p>{t('attachmentLoadFailed')}</p>
+              <Button type="button" variant="outline" onClick={loadAttachments}>{t('retryAttachments')}</Button>
+            </div>
+          )}
           {/* Email address */}
           <div className="space-y-2">
             <Label htmlFor="email">{t('to')}</Label>
             <Input
               id="email"
+              className="min-h-[44px] text-[16px] sm:min-h-0 sm:text-sm"
               type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -266,13 +285,13 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
           {/* Subject */}
           <div className="space-y-2">
             <Label htmlFor="subject">{t('subject')}</Label>
-            <Input id="subject" value={subject} onChange={(e) => setSubject(e.target.value)} />
+            <Input className="min-h-[44px] text-[16px] sm:min-h-0 sm:text-sm" id="subject" value={subject} onChange={(e) => setSubject(e.target.value)} />
           </div>
 
           {/* Message */}
           <div className="space-y-2">
             <Label htmlFor="message">{t('message')}</Label>
-            <Textarea id="message" value={message} onChange={(e) => setMessage(e.target.value)} rows={6} />
+            <Textarea className="text-[16px] sm:text-sm" id="message" value={message} onChange={(e) => setMessage(e.target.value)} rows={6} />
           </div>
 
           {/* Invoice PDF attachment (always included) */}
@@ -366,12 +385,14 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
                         <div className="flex items-center gap-2">
                           <span className="font-medium text-sm truncate">{receipt.supplier}</span>
                           {receipt.category && (
-                            <span className="text-xs text-muted-foreground">({receipt.category})</span>
+                            <span className="text-xs text-muted-foreground">
+                              ({categoryLabel(receipt.category, te)})
+                            </span>
                           )}
                         </div>
                         <p className="text-xs text-muted-foreground">
                           {format(parseLocalDate(receipt.date), 'd MMM yyyy', { locale: dateLocale })} •{' '}
-                          {(receipt.amount_base || receipt.amount).toLocaleString(formatLocale)} {baseCurrencySymbol}
+                          {receipt.amount.toLocaleString(formatLocale)} {receipt.currency || '—'}
                         </p>
                       </div>
                       {receipt.attachment_url && (
@@ -391,7 +412,7 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
                     <div className="pt-2 border-t mt-2 text-sm text-muted-foreground">
                       {t('receiptsSelected', { count: selectedReceipts.length })}
                       <span className="ml-1">
-                        ({selectedTotal.toLocaleString(formatLocale)} {baseCurrencySymbol})
+                        {selectedTotals.map(({ amount, currency }) => `${amount.toLocaleString(formatLocale)} ${currency || '—'}`).join(' · ')}
                       </span>
                     </div>
                   )}
@@ -399,13 +420,13 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
               )}
             </div>
           }
-        </div>
+        </fieldset>
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={sending}>
+          <Button className="min-h-[44px] text-[14px] sm:min-h-0 sm:text-sm" variant="outline" onClick={() => onOpenChange(false)} disabled={sending}>
             {tc('cancel')}
           </Button>
-          <Button onClick={handleSend} disabled={sending || !email}>
+          <Button className="min-h-[44px] text-[14px] sm:min-h-0 sm:text-sm" onClick={handleSend} disabled={!mailRequest.ready || sending || (!mailRequest.pending && (!email || loading || attachmentError || attachmentsFor !== invoice?.id))}>
             {sending ? (
               <>
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -414,7 +435,7 @@ export function SendInvoiceDialog({ invoice, open, onOpenChange, onSuccess }: Se
             ) : (
               <>
                 <Mail className="mr-2 h-4 w-4" />
-                {t('sendInvoice')}
+                {mailRequest.pending ? t('checkPreviousSend') : t('sendInvoice')}
               </>
             )}
           </Button>

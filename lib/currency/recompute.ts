@@ -56,15 +56,16 @@ export async function recomputeBaseAmounts(
   }
 
   // --- Gigs ---------------------------------------------------------------
-  const { data: gigs } = await supabase
+  const { data: gigs, error: gigsError } = await supabase
     .from('gigs')
     .select('id, fee, travel_expense, currency, date, start_date')
     .eq('company_id', companyId)
+  if (gigsError) throw new Error('Could not read gigs for currency recomputation')
   let gigCount = 0
   for (const g of gigs ?? []) {
     const r = await rateFor(g.currency, g.start_date || g.date)
     if (r === null) continue
-    await supabase
+    const { data: updated, error: updateError } = await supabase
       .from('gigs')
       .update({
         fee_base: g.fee != null ? round2(Number(g.fee) * r) : null,
@@ -72,42 +73,56 @@ export async function recomputeBaseAmounts(
         exchange_rate: r,
       })
       .eq('id', g.id)
-    gigCount++
+      .eq('company_id', companyId)
+      .select('id')
+      .single()
+    if (updateError || !updated) failures++
+    else gigCount++
   }
 
   // --- Expenses -----------------------------------------------------------
-  const { data: expenses } = await supabase
+  const { data: expenses, error: expensesError } = await supabase
     .from('expenses')
     .select('id, amount, currency, date')
     .eq('company_id', companyId)
+  if (expensesError) throw new Error('Could not read expenses for currency recomputation')
   let expenseCount = 0
   for (const e of expenses ?? []) {
     const r = await rateFor(e.currency, e.date)
     if (r === null) continue
-    await supabase
+    const { data: updated, error: updateError } = await supabase
       .from('expenses')
       .update({ amount_base: e.amount != null ? round2(Number(e.amount) * r) : null })
       .eq('id', e.id)
-    expenseCount++
+      .eq('company_id', companyId)
+      .select('id')
+      .single()
+    if (updateError || !updated) failures++
+    else expenseCount++
   }
 
   // --- Invoices -----------------------------------------------------------
-  const { data: invoices } = await supabase
+  const { data: invoices, error: invoicesError } = await supabase
     .from('invoices')
     .select('id, total, currency, invoice_date')
     .eq('company_id', companyId)
+  if (invoicesError) throw new Error('Could not read invoices for currency recomputation')
   let invoiceCount = 0
   for (const inv of invoices ?? []) {
     const r = await rateFor(inv.currency, inv.invoice_date)
     if (r === null) continue
-    await supabase
+    const { data: updated, error: updateError } = await supabase
       .from('invoices')
       .update({
         total_base: inv.total != null ? round2(Number(inv.total) * r) : null,
         exchange_rate: r,
       })
       .eq('id', inv.id)
-    invoiceCount++
+      .eq('company_id', companyId)
+      .select('id')
+      .single()
+    if (updateError || !updated) failures++
+    else invoiceCount++
   }
 
   return { base, gigs: gigCount, expenses: expenseCount, invoices: invoiceCount, failures }

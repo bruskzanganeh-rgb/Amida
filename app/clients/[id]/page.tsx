@@ -23,6 +23,7 @@ import { formatCurrency, type SupportedCurrency } from '@/lib/currency/exchange'
 import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
 
 type Client = {
+  archived_at?: string | null
   id: string
   name: string
   org_number: string | null
@@ -139,7 +140,7 @@ export default function ClientDetailPage() {
   if (!client) {
     return (
       <div className="space-y-6">
-        <Link href="/config?tab=clients">
+        <Link href="/finance?tab=clients">
           <Button variant="ghost" size="sm">
             <ArrowLeft className="mr-2 h-4 w-4" />
             {t('backToClients')}
@@ -156,7 +157,7 @@ export default function ClientDetailPage() {
   return (
     <div className="space-y-6">
       {/* Back button */}
-      <Link href="/config?tab=clients">
+      <Link href="/finance?tab=clients">
         <Button variant="ghost" size="sm">
           <ArrowLeft className="mr-2 h-4 w-4" />
           {t('backToClients')}
@@ -168,6 +169,7 @@ export default function ClientDetailPage() {
         <h1 className="text-3xl font-bold tracking-tight flex items-center gap-3">
           <Building2 className="h-8 w-8" />
           {client.name}
+          {client.archived_at && <Badge variant="secondary">{t('archivedClients')}</Badge>}
         </h1>
         <div className="flex items-center gap-4 mt-2 text-muted-foreground">
           {client.org_number && (

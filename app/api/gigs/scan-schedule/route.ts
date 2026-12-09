@@ -72,6 +72,7 @@ export async function POST(request: NextRequest) {
       projectName: result.project_name,
       venue: result.venue,
       venues: result.venues || null, // per-date venue overrides
+      organizer: result.organizer || null,
       confidence: result.confidence,
     })
   } catch (error) {

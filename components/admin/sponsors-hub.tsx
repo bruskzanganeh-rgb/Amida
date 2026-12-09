@@ -465,13 +465,21 @@ export function SponsorsHub({
   }
 
   async function handleDeleteSponsor(id: string) {
-    await supabase.from('sponsors').delete().eq('id', id)
+    const { error } = await supabase.from('sponsors').delete().eq('id', id).select('id').single()
+    if (error) {
+      toast.error(t('sponsorChangeFailed'))
+      return
+    }
     setSponsors((prev) => prev.filter((s) => s.id !== id))
     toast.success(tToast('sponsorDeleted'))
   }
 
   async function handleToggleSponsor(id: string, active: boolean | null) {
-    await supabase.from('sponsors').update({ active: !active }).eq('id', id)
+    const { error } = await supabase.from('sponsors').update({ active: !active }).eq('id', id).select('id').single()
+    if (error) {
+      toast.error(t('sponsorChangeFailed'))
+      return
+    }
     setSponsors((prev) => prev.map((s) => (s.id === id ? { ...s, active: !active } : s)))
   }
 

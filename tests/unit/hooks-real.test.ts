@@ -3,8 +3,17 @@
  * The hooks.test.ts file mocks SWR, which means hook internals never run.
  * This file captures and invokes fetchers to get actual coverage.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { renderHook, waitFor } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { renderHook as originalRenderHook, waitFor, cleanup } from '@testing-library/react'
+
+import { createElement, type ReactNode } from 'react'
+import { SWRConfig } from 'swr'
+function renderHook<T>(callback: () => T) {
+  const cache = new Map()
+  return originalRenderHook(callback, { wrapper: ({ children }: { children: ReactNode }) =>
+    createElement(SWRConfig, { value: { provider: () => cache, shouldRetryOnError: false } }, children) })
+}
+afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 // ── Hoisted mocks ──
 const { mockSupabase, mockFetch } = vi.hoisted(() => {
@@ -25,6 +34,11 @@ const { mockSupabase, mockFetch } = vi.hoisted(() => {
 
   const mockSupabase = {
     auth: {
+      onAuthStateChange: vi.fn((callback: (event: string, session: { user: { id: string } } | null) => void) => {
+        let active = true
+        void mockSupabase.auth.getUser().then(({ data }) => { if (active) callback('INITIAL_SESSION', data.user ? { user: data.user } : null) })
+        return { data: { subscription: { unsubscribe: () => { active = false } } } }
+      }),
       getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'user-1' } } }),
       getSession: vi.fn().mockResolvedValue({ data: { session: { user: { id: 'user-1' } } } }),
     },
@@ -57,7 +71,8 @@ vi.mock('next-intl', () => ({
 // Override global fetch
 beforeEach(() => {
   vi.clearAllMocks()
-  globalThis.fetch = mockFetch as unknown as typeof fetch
+  mockSupabase.auth.getUser.mockResolvedValue({ data: { user: { id: 'user-1' } } })
+  vi.stubGlobal('fetch', mockFetch)
 })
 
 // ============================================================
@@ -90,8 +105,10 @@ describe('useCompany (real)', () => {
         const obj: Record<string, unknown> = {
           select: vi.fn(() => obj),
           eq: vi.fn(() => obj),
+          is: vi.fn(() => obj),
           order: vi.fn(() => obj),
           single: vi.fn(() => Promise.resolve({ data: membership, error: null })),
+          maybeSingle: vi.fn(() => Promise.resolve({ data: membership, error: null })),
           then: (fn: (v: unknown) => unknown) => Promise.resolve({ data: [membership], error: null }).then(fn),
         }
         return obj
@@ -100,6 +117,7 @@ describe('useCompany (real)', () => {
         const obj: Record<string, unknown> = {
           select: vi.fn(() => obj),
           eq: vi.fn(() => obj),
+          is: vi.fn(() => obj),
           single: vi.fn(() => Promise.resolve({ data: company, error: null })),
           then: (fn: (v: unknown) => unknown) => Promise.resolve({ data: company, error: null }).then(fn),
         }
@@ -120,8 +138,8 @@ describe('useCompany (real)', () => {
       json: () =>
         Promise.resolve({
           members: [
-            { id: 'm1', user_id: 'user-1', role: 'owner', removed_at: null },
-            { id: 'm2', user_id: 'user-2', role: 'member', removed_at: '2024-01-01' },
+            { id: 'm1', company_id: 'comp-1', user_id: 'user-1', role: 'owner', removed_at: null },
+            { id: 'm2', company_id: 'comp-1', user_id: 'user-2', role: 'member', removed_at: '2024-01-01' },
           ],
         }),
     })
@@ -141,7 +159,7 @@ describe('useCompany (real)', () => {
     expect(result.current.allMembers).toHaveLength(2)
   })
 
-  it('falls back to basic member query when /api/company/members fails', async () => {
+  it('reports an error without exposing incomplete company data when member loading fails', async () => {
     mockSupabase.auth.getUser.mockResolvedValue({ data: { user: { id: 'user-1' } } })
 
     const membership = { company_id: 'comp-1', user_id: 'user-1', role: 'owner' }
@@ -153,8 +171,10 @@ describe('useCompany (real)', () => {
         const obj: Record<string, unknown> = {
           select: vi.fn(() => obj),
           eq: vi.fn(() => obj),
+          is: vi.fn(() => obj),
           order: vi.fn(() => Promise.resolve({ data: basicMembers, error: null })),
           single: vi.fn(() => Promise.resolve({ data: membership, error: null })),
+          maybeSingle: vi.fn(() => Promise.resolve({ data: membership, error: null })),
           then: (fn: (v: unknown) => unknown) => Promise.resolve({ data: basicMembers, error: null }).then(fn),
         }
         return obj
@@ -163,6 +183,7 @@ describe('useCompany (real)', () => {
         const obj: Record<string, unknown> = {
           select: vi.fn(() => obj),
           eq: vi.fn(() => obj),
+          is: vi.fn(() => obj),
           single: vi.fn(() => Promise.resolve({ data: company, error: null })),
           then: (fn: (v: unknown) => unknown) => Promise.resolve({ data: company, error: null }).then(fn),
         }
@@ -185,12 +206,13 @@ describe('useCompany (real)', () => {
 
     await waitFor(
       () => {
-        expect(result.current.company).toBeTruthy()
+        expect(result.current.error).toBeTruthy()
       },
       { timeout: 3000 },
     )
 
-    expect(result.current.members).toHaveLength(1)
+    expect(result.current.company).toBeNull()
+    expect(result.current.members).toHaveLength(0)
   })
 })
 
@@ -223,8 +245,10 @@ describe('useSubscription (real)', () => {
         const obj: Record<string, unknown> = {
           select: vi.fn(() => obj),
           eq: vi.fn(() => obj),
+          is: vi.fn(() => obj),
           limit: vi.fn(() => obj),
           single: vi.fn(() => Promise.resolve({ data: usageData })),
+          maybeSingle: vi.fn(() => Promise.resolve({ data: usageData, error: null })),
           then: (fn: (v: unknown) => unknown) => Promise.resolve({ data: usageData }).then(fn),
         }
         return obj
@@ -269,6 +293,7 @@ describe('useSubscription (real)', () => {
     }
 
     mockFetch.mockImplementation((url: string) => {
+      if (url === '/api/subscription') return Promise.resolve({ ok: true, json: async () => ({ subscription: sub, plan: sub.plan }) })
       if (typeof url === 'string' && url.includes('/api/config/tiers')) {
         return Promise.resolve({ ok: true, json: () => Promise.resolve(tierConfig) })
       }
@@ -317,8 +342,10 @@ describe('useSubscription (real)', () => {
         const obj: Record<string, unknown> = {
           select: vi.fn(() => obj),
           eq: vi.fn(() => obj),
+          is: vi.fn(() => obj),
           limit: vi.fn(() => obj),
           single: vi.fn(() => Promise.resolve({ data: usageData })),
+          maybeSingle: vi.fn(() => Promise.resolve({ data: usageData, error: null })),
           then: (fn: (v: unknown) => unknown) => Promise.resolve({ data: usageData }).then(fn),
         }
         return obj
@@ -363,6 +390,7 @@ describe('useSubscription (real)', () => {
     }
 
     mockFetch.mockImplementation((url: string) => {
+      if (url === '/api/subscription') return Promise.resolve({ ok: true, json: async () => ({ subscription: sub, plan: sub.plan }) })
       if (typeof url === 'string' && url.includes('/api/config/tiers')) {
         return Promise.resolve({ ok: true, json: () => Promise.resolve(tierConfig) })
       }
@@ -435,6 +463,7 @@ describe('useCachedData fetchers', () => {
         const obj: Record<string, unknown> = {
           select: vi.fn(() => obj),
           eq: vi.fn(() => obj),
+          is: vi.fn(() => obj),
           single: vi.fn(() => Promise.resolve({ data: settings, error: null })),
           then: (fn: (v: unknown) => unknown) => Promise.resolve({ data: settings, error: null }).then(fn),
         }

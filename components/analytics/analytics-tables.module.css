@@ -1,0 +1,10 @@
+/* Keep one semantic table and one set of values at both screen sizes. */
+.responsiveTable { display: block; }
+@media (min-width: 768px) {
+  .responsiveTable { display: table; }
+  .responsiveTable > thead { display: table-header-group; }
+  .responsiveTable > tbody { display: table-row-group; }
+  .responsiveTable > tbody > tr { display: table-row; }
+  .responsiveTable > tbody > tr > td { display: table-cell; }
+  .responsiveTable [data-numeric] { text-align: right; }
+}

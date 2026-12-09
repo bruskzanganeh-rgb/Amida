@@ -17,6 +17,7 @@ type ConfirmDialogProps = {
   onOpenChange: (open: boolean) => void
   title: string
   description: string
+  confirmDisabled?: boolean
   confirmLabel?: string
   cancelLabel?: string
   variant?: 'default' | 'destructive'
@@ -29,6 +30,7 @@ export function ConfirmDialog({
   title,
   description,
   confirmLabel,
+  confirmDisabled = false,
   cancelLabel,
   variant = 'default',
   onConfirm,
@@ -36,17 +38,18 @@ export function ConfirmDialog({
   const tc = useTranslations('common')
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
+      <AlertDialogContent className="w-[calc(100vw-2rem)] max-h-[90vh] overflow-y-auto rounded-xl motion-reduce:animate-none">
         <AlertDialogHeader>
-          <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription className="whitespace-pre-line">{description}</AlertDialogDescription>
+          <AlertDialogTitle className="text-[16px] sm:text-lg">{title}</AlertDialogTitle>
+          <AlertDialogDescription className="whitespace-pre-line text-[14px] leading-relaxed sm:text-sm">{description}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel>{cancelLabel || tc('cancel')}</AlertDialogCancel>
+          <AlertDialogCancel className="min-h-[44px] text-[14px] sm:min-h-8 sm:text-sm">{cancelLabel || tc('cancel')}</AlertDialogCancel>
           <AlertDialogAction
             onClick={onConfirm}
+            disabled={confirmDisabled}
             className={
-              variant === 'destructive' ? 'bg-destructive text-destructive-foreground hover:bg-destructive/90' : ''
+              'min-h-[44px] text-[14px] sm:min-h-8 sm:text-sm ' + (variant === 'destructive' ? 'bg-destructive text-destructive-foreground hover:bg-destructive/90' : '')
             }
           >
             {confirmLabel || tc('confirm')}

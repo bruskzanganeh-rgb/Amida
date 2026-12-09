@@ -7,7 +7,6 @@ import { usePathname } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import { cn } from '@/lib/utils'
 import { User, Users, Search } from 'lucide-react'
-import Image from 'next/image'
 import { motion } from 'framer-motion'
 import { navigationItems } from './nav-items'
 import { useGigFilter } from '@/lib/hooks/use-gig-filter'
@@ -21,7 +20,7 @@ const CommandPalette = dynamic(() => import('./command-palette').then((m) => m.C
 export function Header() {
   const pathname = usePathname()
   const t = useTranslations('nav')
-  const { isSharedMode, showOnlyMine, toggleShowOnlyMine } = useGigFilter()
+  const { isSharedMode, showOnlyMine, toggleShowOnlyMine, loaded: filterLoaded, loadError: filterError, saving: filterSaving, retry: retryFilter } = useGigFilter()
   const actionCount = useActionCount()
   const { sponsor, isFree } = useSponsor()
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -44,15 +43,11 @@ export function Header() {
   return (
     <header
       className="z-50 w-full shrink-0 border-b pt-[env(safe-area-inset-top)] transform-gpu"
-      style={{ backgroundColor: '#0B1E3A', borderColor: '#102544' }}
+      style={{ backgroundColor: '#142b34', borderColor: '#2b424a' }}
     >
-      <div className="flex h-[44px] items-center gap-3 px-4 md:px-6 overflow-hidden">
-        {/* Spacer for mobile (logo centered) */}
-        <div className="md:hidden" />
-
-        {/* Logo */}
-        <Link href="/dashboard" className="mr-2 shrink-0">
-          <Image src="/logo.png" alt="Amida" width={24} height={24} />
+      <div className="flex h-[44px] items-center gap-2 xl:gap-3 px-4 md:px-4 xl:px-6 overflow-hidden">
+        <Link href="/dashboard" aria-label="Amida" className="mr-1 xl:mr-2 flex h-11 shrink-0 items-center">
+          <img src="/amida-wordmark-light.svg" alt="" width="90" height="23" />
         </Link>
 
         {/* Desktop nav */}
@@ -63,15 +58,18 @@ export function Header() {
               <Link
                 key={item.nameKey}
                 href={item.href}
+                aria-label={t(item.nameKey)}
+                aria-current={isActive ? 'page' : undefined}
+                aria-describedby={item.nameKey === 'finance' && actionCount > 0 ? 'header-invoice-count' : undefined}
                 className={cn(
-                  'relative flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[13px] font-medium',
+                  'relative flex items-center gap-1.5 rounded-md px-1.5 xl:px-2.5 py-1 text-[13px] font-medium',
                   !isActive && 'header-nav-link',
                 )}
                 style={{ color: isActive ? '#ffffff' : '#94a3b8' }}
               >
                 <item.icon className="h-3.5 w-3.5 shrink-0" style={{ color: isActive ? '#F59E0B' : undefined }} />
                 {item.nameKey === 'finance' && actionCount > 0 && (
-                  <span className="absolute -top-1.5 -right-1.5 flex items-center justify-center min-w-[14px] h-[14px] rounded-full bg-destructive text-white text-[9px] font-bold leading-none px-0.5">
+                  <span id="header-invoice-count" className="absolute -top-1.5 -right-1.5 flex items-center justify-center min-w-[14px] h-[14px] rounded-full bg-destructive text-white text-[9px] font-bold leading-none px-0.5">
                     {actionCount > 9 ? '9+' : actionCount}
                   </span>
                 )}
@@ -90,18 +88,19 @@ export function Header() {
         </nav>
 
         {/* Right side */}
-        <div className="flex-1 md:hidden" />
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex-1 min-w-0 md:hidden" />
+        <div className="flex items-center justify-end gap-1 sm:gap-2 xl:gap-3 min-w-0">
           {isSharedMode && (
             <>
               <button
-                onClick={toggleShowOnlyMine}
+                onClick={filterError ? retryFilter : toggleShowOnlyMine}
+                disabled={!filterLoaded || filterSaving}
                 className="flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors hover:bg-white/10"
                 style={{ color: showOnlyMine ? '#c4b5fd' : '#94a3b8' }}
-                title={showOnlyMine ? t('showingMyGigs') : t('showingTeamGigs')}
+                title={filterError ? t('filterRetry') : showOnlyMine ? t('showingMyGigs') : t('showingTeamGigs')}
               >
                 {showOnlyMine ? <User className="h-3.5 w-3.5" /> : <Users className="h-3.5 w-3.5" />}
-                {showOnlyMine ? t('mineShort') : t('allShort')}
+                {filterError ? t('filterRetry') : !filterLoaded ? '…' : showOnlyMine ? t('mineShort') : t('allShort')}
               </button>
               <div className="h-5 border-l border-white/10" />
             </>
@@ -113,7 +112,7 @@ export function Header() {
             title="Search (⌘K)"
           >
             <Search className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline text-[11px]">⌘K</span>
+            <span className="hidden xl:inline text-[11px]">⌘K</span>
           </button>
           <div className="h-5 border-l border-white/10" />
           <UserMenu />

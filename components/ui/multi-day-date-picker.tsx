@@ -34,6 +34,8 @@ type MultiDayDatePickerProps = {
   parsedSessions?: Record<string, Session[]>
   parsingSessions?: Record<string, boolean>
   onParseScheduleText?: (date: string, text: string) => void
+  commonVenue?: string
+  onCommonVenueChange?: (venue: string) => void
   dateVenues?: Record<string, string>
   onDateVenuesChange?: (venues: Record<string, string>) => void
 }
@@ -48,6 +50,8 @@ export function MultiDayDatePicker({
   parsedSessions,
   parsingSessions,
   onParseScheduleText,
+  commonVenue,
+  onCommonVenueChange,
   dateVenues,
   onDateVenuesChange,
 }: MultiDayDatePickerProps) {
@@ -77,25 +81,21 @@ export function MultiDayDatePicker({
   }, [selectedDates])
 
   // Auto-open times section if scheduleTexts has values (edit mode or after import)
-  const prevScheduleTextsCount = useRef(0)
+  const previousLoadedValues = useRef('')
   useEffect(() => {
-    if (scheduleTexts) {
-      const texts = Object.values(scheduleTexts).filter((t) => t.trim())
-      const hasTexts = texts.length > 0
-      if (hasTexts && (!showTimes || texts.length !== prevScheduleTextsCount.current)) {
-        prevScheduleTextsCount.current = texts.length
-        setShowTimes(true)
-        // Check if all texts are the same
-        const allSame = texts.every((t) => t === texts[0])
-        // If per-date venues exist, force per-day mode (so venue inputs are visible)
-        const hasPerDateVenues = dateVenues && Object.keys(dateVenues).length > 0
-        setAllSameText(allSame && !hasPerDateVenues)
-        if (allSame) {
-          setSharedText(texts[0])
-        }
-      }
+    const texts = Object.values(scheduleTexts || {}).filter((text) => text.trim())
+    const venueCount = Object.values(dateVenues || {}).filter(Boolean).length
+    const signature = `${texts.length}:${venueCount}`
+    if (signature === previousLoadedValues.current) return
+    const syncTimes = previousLoadedValues.current === '' || previousLoadedValues.current.split(':')[0] !== String(texts.length)
+    previousLoadedValues.current = signature
+    if (texts.length || venueCount) {
+      setShowTimes(true)
+      const allSame = texts.length === selectedDates.length && texts.length > 0 && texts.every((text) => text === texts[0])
+      if (syncTimes) setAllSameText(allSame)
+      if (allSame) setSharedText(texts[0])
     }
-  }, [scheduleTexts, showTimes, dateVenues])
+  }, [scheduleTexts, dateVenues, selectedDates.length])
 
   function toggleDate(date: Date) {
     if (disabled) return
@@ -180,9 +180,9 @@ export function MultiDayDatePicker({
   const sortedDates = [...selectedDates].sort((a, b) => a.getTime() - b.getTime())
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       {/* Import schedule - prominent button at the top */}
-      {onScanSchedule && !showTimes && (
+      {onScanSchedule && (
         <button
           type="button"
           className="w-full text-sm font-medium text-primary bg-primary/5 hover:bg-primary/10 border border-primary/20 rounded-lg flex items-center justify-center gap-2 py-2.5 transition-colors"
@@ -195,24 +195,40 @@ export function MultiDayDatePicker({
         </button>
       )}
 
+      {onCommonVenueChange && (
+        <label className="block space-y-1.5 text-sm">
+          <span className="font-medium">{t('commonVenue')}</span>
+          <Input
+            value={commonVenue ?? ''}
+            onChange={(event) => onCommonVenueChange(event.target.value)}
+            disabled={disabled}
+            className="h-9"
+            placeholder={t('commonVenuePlaceholder')}
+          />
+          <span className="block text-xs text-muted-foreground">{t('commonVenueHint')}</span>
+        </label>
+      )}
+
       {/* Calendar */}
-      <div className="p-4">
+      <div className="w-full max-w-[420px] mx-auto">
         {/* Month navigation */}
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex items-center justify-between mb-2">
           <Button
             type="button"
             variant="ghost"
             size="sm"
+            aria-label={t('previousMonth')}
             onClick={() => setCurrentMonth(subMonths(currentMonth, 1))}
             disabled={disabled}
           >
             <ChevronLeft className="h-4 w-4" />
           </Button>
-          <span className="font-medium">{format(currentMonth, 'MMMM yyyy', { locale: dateLocale })}</span>
+          <span aria-live="polite" aria-atomic="true" className="font-medium">{format(currentMonth, 'MMMM yyyy', { locale: dateLocale })}</span>
           <Button
             type="button"
             variant="ghost"
             size="sm"
+            aria-label={t('nextMonth')}
             onClick={() => setCurrentMonth(addMonths(currentMonth, 1))}
             disabled={disabled}
           >
@@ -238,11 +254,13 @@ export function MultiDayDatePicker({
             return (
               <button
                 key={day.toISOString()}
+                aria-label={format(day, 'yyyy-MM-dd')}
+                aria-pressed={isSelected}
                 type="button"
                 onClick={() => isCurrentMonth && toggleDate(day)}
                 disabled={disabled || !isCurrentMonth}
                 className={cn(
-                  'aspect-square p-1.5 text-sm rounded-md transition-colors',
+                  'h-11 min-w-0 p-1 text-sm rounded-md transition-colors',
                   !isCurrentMonth && 'text-muted-foreground/30',
                   isCurrentMonth && !isSelected && 'hover:bg-muted/50',
                   isSelected && 'bg-primary text-primary-foreground hover:bg-primary/90',
@@ -260,7 +278,7 @@ export function MultiDayDatePicker({
       </div>
 
       {/* Summary */}
-      <div className="flex items-center justify-between text-sm bg-muted/50 rounded-lg px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-1 text-sm bg-muted/50 rounded-lg px-3 py-2">
         <span className="text-muted-foreground">{t('selectedDays')}</span>
         <div className="flex items-center gap-2">
           <span className="font-medium">
@@ -268,8 +286,9 @@ export function MultiDayDatePicker({
             {selectedDates.length === 1 && format(selectedDates[0], 'd MMMM yyyy', { locale: dateLocale })}
             {selectedDates.length > 1 && (
               <>
-                {format(selectedDates[0], 'd', { locale: dateLocale })}-
-                {format(selectedDates[selectedDates.length - 1], 'd MMMM yyyy', { locale: dateLocale })}
+                {new Intl.DateTimeFormat(appLocale, {
+                  year: 'numeric', month: 'short', day: 'numeric',
+                }).formatRange(sortedDates[0], sortedDates[sortedDates.length - 1])}
                 {` (${selectedDates.length} ${t('daysCount')})`}
               </>
             )}
@@ -300,17 +319,7 @@ export function MultiDayDatePicker({
               />
               <span className="text-muted-foreground">{t('allDaysSameSchedule')}</span>
             </label>
-            {onScanSchedule && (
-              <button
-                type="button"
-                className="text-xs text-primary hover:underline underline-offset-2 flex items-center gap-1"
-                onClick={onScanSchedule}
-                disabled={disabled}
-              >
-                <Upload className="h-3 w-3" />
-                {t('importSchedule')}
-              </button>
-            )}
+
           </div>
 
           {allSameText ? (
@@ -357,6 +366,34 @@ export function MultiDayDatePicker({
                   </div>
                 ) : null
               })()}
+              {onDateVenuesChange && (
+                <details className="pt-2" open={Object.values(dateVenues || {}).some(Boolean) || undefined}>
+                  <summary className="cursor-pointer text-xs font-medium text-muted-foreground py-2">{t('differentVenues')}</summary>
+                  <div className="space-y-2 pt-1">
+                    {sortedDates.map((date) => {
+                      const key = format(date, 'yyyy-MM-dd')
+                      return (
+                        <label key={key} className="flex items-center gap-2 text-xs">
+                          <span className="w-[75px] shrink-0 text-muted-foreground">{format(date, 'EEE d MMM', { locale: dateLocale })}</span>
+                          <Input
+                            value={dateVenues?.[key] ?? ''}
+                            aria-label={t('venueForDate', { date: format(date, 'd MMM', { locale: dateLocale }) })}
+                            placeholder={commonVenue || t('venuePlaceholder')}
+                            className="h-9 text-sm"
+                            disabled={disabled}
+                            onChange={(event) => {
+                              const next = { ...(dateVenues || {}) }
+                              if (event.target.value) next[key] = event.target.value
+                              else delete next[key]
+                              onDateVenuesChange(next)
+                            }}
+                          />
+                        </label>
+                      )
+                    })}
+                  </div>
+                </details>
+              )}
             </div>
           ) : (
             /* Per-day inputs */
@@ -415,7 +452,8 @@ export function MultiDayDatePicker({
                             }
                             onDateVenuesChange(next)
                           }}
-                          placeholder={t('venuePlaceholder')}
+                          aria-label={t('venueForDate', { date: format(date, 'd MMM', { locale: dateLocale }) })}
+                          placeholder={commonVenue || t('venuePlaceholder')}
                           className="text-[11px] h-7"
                           disabled={disabled}
                         />

@@ -1,0 +1,21 @@
+.typeForm {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 88px auto;
+  gap: 8px;
+}
+.typeName { min-width: 0; }
+@media (max-width: 639px) {
+  .typeForm { grid-template-columns: minmax(0, 1fr) auto; }
+  .typeName { grid-column: span 2; }
+}
+@media (max-width: 767px) {
+  .page button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .page input,
+  .page textarea {
+    min-height: 44px;
+    font-size: 16px;
+  }
+}

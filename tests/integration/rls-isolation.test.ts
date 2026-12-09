@@ -1,442 +1,159 @@
-/**
- * Cross-tenant RLS isolation tests
- *
- * Verifies that a user from Company A cannot read, insert, or modify
- * data belonging to Company B. This is critical for multi-tenant security.
- *
- * Uses the test owner account (E2E Test AB) and attempts to access
- * data from a different company to verify RLS blocks it.
- */
-import { describe, test, expect, beforeAll } from 'vitest'
-import { createClient } from '@supabase/supabase-js'
-import dotenv from 'dotenv'
-import path from 'path'
-
-dotenv.config({ path: path.resolve(__dirname, '../../.env.local'), override: true })
-dotenv.config({ path: path.resolve(__dirname, '../.env.test'), override: true })
-
-const TEST_COMPANY_ID = '11111111-1111-1111-1111-111111111111'
-// A UUID that does NOT belong to the test company
-const OTHER_COMPANY_ID = '99999999-9999-9999-9999-999999999999'
-const OTHER_USER_ID = '99999999-aaaa-bbbb-cccc-999999999999'
-
-function getAnonClient() {
-  return createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!)
-}
-
-function getAdminClient() {
-  return createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
-    auth: { autoRefreshToken: false, persistSession: false },
+import { authorizeEmailAttachments } from '@/lib/invoices/authorize-email-attachments'
+/** Real fixtures in two disposable local companies. No empty-data success. */
+import {beforeAll,afterAll,describe,it,expect} from 'vitest'
+import {createClient} from '@supabase/supabase-js'
+import {execFileSync} from 'node:child_process'
+import {randomUUID} from 'node:crypto'
+import {TEST_COMPANY_ID,TEST_OWNER_ID,OTHER_COMPANY_ID,OTHER_USER_ID} from './local-config'
+const sql=(q:string)=>execFileSync('/opt/homebrew/opt/libpq/bin/psql',['postgresql://postgres:postgres@127.0.0.1:58322/postgres','-X','-qAt','-v','ON_ERROR_STOP=1','-c',q],{encoding:'utf8'}).trim()
+const client=()=>createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!,process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,{auth:{persistSession:false,autoRefreshToken:false,storageKey:randomUUID()}})
+const user=client(),other=client()
+const tables=['clients','gig_types','positions','gigs','gig_dates','contacts','expenses','invoices'] as const
+const fixtures=[{company:TEST_COMPANY_ID,user:TEST_OWNER_ID,ids:Object.fromEntries(tables.map(t=>[t,randomUUID()]))},{company:OTHER_COMPANY_ID,user:OTHER_USER_ID,ids:Object.fromEntries(tables.map(t=>[t,randomUUID()]))}]
+beforeAll(async()=>{
+ for(const [c,email,password] of [[user,process.env.E2E_EMAIL,process.env.E2E_PASSWORD],[other,process.env.AMIDA_OTHER_EMAIL,process.env.AMIDA_OTHER_PASSWORD]] as const){
+  const {error}=await c.auth.signInWithPassword({email:email!,password:password!});expect(error).toBeNull()
+ }
+ for(const f of fixtures){const i=f.ids;const common=`'${f.company}','${f.user}'`
+ sql(`BEGIN;
+ INSERT INTO clients(id,name,company_id,user_id) VALUES('${i.clients}','Isolation client',${common});
+ INSERT INTO gig_types(id,name,vat_rate,company_id,user_id) VALUES('${i.gig_types}','Isolation type',0,${common});
+ INSERT INTO positions(id,name,company_id,user_id) VALUES('${i.positions}','Isolation role',${common});
+ INSERT INTO gigs(id,gig_type_id,date,fee,project_name,status,company_id,user_id) VALUES('${i.gigs}','${i.gig_types}','2099-01-01',100,'Isolation gig','accepted',${common});
+ INSERT INTO gig_dates(id,gig_id,date,company_id,user_id) VALUES('${i.gig_dates}','${i.gigs}','2099-01-01',${common});
+ INSERT INTO contacts(id,client_id,name,company_id,user_id) VALUES('${i.contacts}','${i.clients}','Isolation contact',${common});
+ INSERT INTO expenses(id,date,supplier,amount,company_id,user_id) VALUES('${i.expenses}','2099-01-01','Isolation expense',100,${common});
+ INSERT INTO invoices(id,client_id,invoice_number,invoice_date,due_date,subtotal,vat_rate,vat_amount,total,company_id,user_id) VALUES('${i.invoices}','${i.clients}',991,'2099-01-01','2099-02-01',100,0,0,100,${common});
+ COMMIT;`)
+ }
+})
+afterAll(()=>{
+ for(const f of fixtures) for(const table of ['invoices','expenses','contacts','gig_dates','gigs','positions','gig_types','clients'])sql(`DELETE FROM public.${table} WHERE id='${f.ids[table]}'`)
+})
+describe('Tenant isolation with confirmed fixtures',()=>{
+ for(const table of tables){
+  it(`${table}: ${table==='contacts'?'legacy direct access stays denied':'owner reads the exact fixture'}`,async()=>{
+   const {data,error}=await other.from(table).select('id').eq('id',fixtures[1].ids[table]);if(table==='contacts'){expect(error?.code).toBe('42501');expect(data).toBeNull()}else{expect(error).toBeNull();expect(data).toEqual([{id:fixtures[1].ids[table]}])}
   })
-}
-
-describe('Cross-tenant RLS isolation', () => {
-  let userClient: ReturnType<typeof getAnonClient>
-  let otherCompanyGigId: string | null = null
-  let otherCompanyClientId: string | null = null
-  const otherCompanyInvoiceId: string | null = null
-  let otherCompanyGigTypeId: string | null = null
-  let otherCompanyPositionId: string | null = null
-  let otherCompanyGigDateId: string | null = null
-  let otherCompanyContactId: string | null = null
-
-  beforeAll(async () => {
-    // Sign in as test owner (Company A)
-    const client = getAnonClient()
-    const { error } = await client.auth.signInWithPassword({
-      email: process.env.E2E_EMAIL || 'e2e-owner@amida-test.com',
-      password: process.env.E2E_PASSWORD || 'testowner123',
-    })
-    if (error) throw new Error(`Auth failed: ${error.message}`)
-    userClient = client
-
-    // Use admin client to seed data for "other company" that our user should NOT see
-    const admin = getAdminClient()
-
-    // Create the other company row (required for FK constraints on company_id)
-    const { error: compErr } = await admin.from('companies').upsert({
-      id: OTHER_COMPANY_ID,
-      company_name: 'RLS-Test-Other-Company',
-      org_number: '000000-0000',
-      address: 'Testgatan 99',
-      email: 'rls-test@other-company.invalid',
-      phone: '000-0000000',
-      bank_account: '0000-0000000000',
-    })
-    if (compErr) throw new Error(`Company seed failed: ${compErr.message}`)
-
-    // Create a test client for the other company
-    const { data: cl } = await admin
-      .from('clients')
-      .insert({
-        name: 'RLS-Test-Other-Company-Client',
-        company_id: OTHER_COMPANY_ID,
-      })
-      .select('id')
-      .single()
-    otherCompanyClientId = cl?.id || null
-
-    // Create a gig_type for the other company
-    const { data: otherGt } = await admin
-      .from('gig_types')
-      .insert({
-        name: 'RLS-Test-Other-GigType',
-        vat_rate: 6.0,
-        company_id: OTHER_COMPANY_ID,
-      })
-      .select('id')
-      .single()
-    otherCompanyGigTypeId = otherGt?.id || null
-
-    // Create a position for the other company
-    const { data: otherPos } = await admin
-      .from('positions')
-      .insert({
-        name: 'RLS-Test-Other-Position',
-        company_id: OTHER_COMPANY_ID,
-      })
-      .select('id')
-      .single()
-    otherCompanyPositionId = otherPos?.id || null
-
-    // Create a test gig for the other company
-    if (otherCompanyGigTypeId) {
-      const { data: gig } = await admin
-        .from('gigs')
-        .insert({
-          date: '2099-01-01',
-          gig_type_id: otherCompanyGigTypeId,
-          project_name: 'RLS-Test-Other-Company-Gig',
-          company_id: OTHER_COMPANY_ID,
-          status: 'accepted',
-        })
-        .select('id')
-        .single()
-      otherCompanyGigId = gig?.id || null
-
-      // Create a gig_date for the other company's gig
-      if (otherCompanyGigId) {
-        const { data: gd } = await admin
-          .from('gig_dates')
-          .insert({
-            gig_id: otherCompanyGigId,
-            date: '2099-01-01',
-            company_id: OTHER_COMPANY_ID,
-          })
-          .select('id')
-          .single()
-        otherCompanyGigDateId = gd?.id || null
-      }
-    }
-
-    // Create a contact for the other company (linked to other company's client)
-    if (otherCompanyClientId) {
-      const { data: ct } = await admin
-        .from('contacts')
-        .insert({
-          client_id: otherCompanyClientId,
-          name: 'RLS-Test-Other-Contact',
-          email: 'rls-test@other-company.invalid',
-          company_id: OTHER_COMPANY_ID,
-        })
-        .select('id')
-        .single()
-      otherCompanyContactId = ct?.id || null
-    }
-
-    return async () => {
-      // Cleanup: remove test data (order matters due to FK constraints)
-      const cleanup = getAdminClient()
-      if (otherCompanyGigDateId) await cleanup.from('gig_dates').delete().eq('id', otherCompanyGigDateId)
-      if (otherCompanyGigId) await cleanup.from('gigs').delete().eq('id', otherCompanyGigId)
-      if (otherCompanyContactId) await cleanup.from('contacts').delete().eq('id', otherCompanyContactId)
-      if (otherCompanyClientId) await cleanup.from('clients').delete().eq('id', otherCompanyClientId)
-      if (otherCompanyInvoiceId) await cleanup.from('invoices').delete().eq('id', otherCompanyInvoiceId)
-      if (otherCompanyGigTypeId) await cleanup.from('gig_types').delete().eq('id', otherCompanyGigTypeId)
-      if (otherCompanyPositionId) await cleanup.from('positions').delete().eq('id', otherCompanyPositionId)
-      // Clean up the other company row last (FK dependencies cleaned above)
-      await cleanup.from('companies').delete().eq('id', OTHER_COMPANY_ID)
-    }
+  it(`${table}: another company cannot read it`,async()=>{
+   expect(sql(`SELECT count(*) FROM ${table} WHERE id='${fixtures[1].ids[table]}'`)).toBe('1')
+   const {data,error}=await user.from(table).select('id').eq('id',fixtures[1].ids[table]);if(table==='contacts'){expect(error?.code).toBe('42501');expect(data).toBeNull()}else{expect(error).toBeNull();expect(data).toEqual([])}
   })
-
-  test('cannot read gigs from another company', async () => {
-    const { data } = await userClient.from('gigs').select('id, project_name').eq('company_id', OTHER_COMPANY_ID)
-
-    expect(data).toEqual([])
+ }
+ for(const table of ['clients','gig_types','positions','contacts'] as const){
+  it(`${table}: cross-company update and delete leave fixture unchanged`,async()=>{
+   const id=fixtures[1].ids[table];const before=sql(`SELECT row_to_json(t) FROM ${table} t WHERE id='${id}'`)
+   const update=await user.from(table).update({name:'Unauthorized'}).eq('id',id).select('id')
+   expect(update.error===null||update.error.code==='42501').toBe(true);expect(update.data??[]).toEqual([])
+   const deletion=await user.from(table).delete().eq('id',id).select('id')
+   expect(deletion.error===null||deletion.error.code==='42501').toBe(true);expect(deletion.data??[]).toEqual([])
+   expect(sql(`SELECT row_to_json(t) FROM ${table} t WHERE id='${id}'`)).toBe(before)
   })
+ }
+ it('rejects a valid cross-company client insert for authorization, not missing fields',async()=>{
+  const id=randomUUID();const {error}=await user.from('clients').insert({id,name:'Forbidden',company_id:OTHER_COMPANY_ID,user_id:TEST_OWNER_ID})
+  try{expect(error?.code).toBe('42501');expect(sql(`SELECT count(*) FROM clients WHERE id='${id}'`)).toBe('0')}finally{sql(`DELETE FROM clients WHERE id='${id}'`)}
+ })
+ it('same role name works in different companies but stays unique inside one company',async()=>{
+  const a=await user.from('positions').select('id,name').eq('id',fixtures[0].ids.positions)
+  const b=await other.from('positions').select('id,name').eq('id',fixtures[1].ids.positions)
+  expect(a.error).toBeNull();expect(b.error).toBeNull()
+  expect(a.data).toEqual([{id:fixtures[0].ids.positions,name:'Isolation role'}])
+  expect(b.data).toEqual([{id:fixtures[1].ids.positions,name:'Isolation role'}])
+  const id=randomUUID()
+  try{
+   const duplicate=await user.from('positions').insert({name:'Isolation role'}).select('id')
+   expect(duplicate.error?.code).toBe('23505')
+   expect(sql(`SELECT count(*) FROM positions WHERE id='${id}'`)).toBe('0')
+  }finally{sql(`DELETE FROM positions WHERE company_id='${TEST_COMPANY_ID}' AND name='Isolation role' AND id<>'${fixtures[0].ids.positions}'`)}
+ })
 
-  test('cannot read clients from another company', async () => {
-    const { data } = await userClient.from('clients').select('id, name').eq('company_id', OTHER_COMPANY_ID)
+ it('both companies can create the same new role through the app data API',async()=>{
+  const name=`Shared role ${randomUUID()}`
+  try{
+   const first=await user.from('positions').insert({name}).select('id,company_id').single()
+   const second=await other.from('positions').insert({name}).select('id,company_id').single()
+   expect(first.error).toBeNull();expect(second.error).toBeNull()
+   expect(first.data?.company_id).toBe(TEST_COMPANY_ID);expect(second.data?.company_id).toBe(OTHER_COMPANY_ID)
+   expect(first.data?.id).not.toBe(second.data?.id)
+  }finally{sql(`DELETE FROM positions WHERE name='${name}' AND company_id IN ('${TEST_COMPANY_ID}','${OTHER_COMPANY_ID}')`)}
+ })
 
-    expect(data).toEqual([])
-  })
+})
 
-  test('cannot read invoices from another company', async () => {
-    const { data } = await userClient.from('invoices').select('id').eq('company_id', OTHER_COMPANY_ID)
+it('invoice import rejects another company client and rolls back numbering',async()=>{
+ const id=randomUUID(),before=sql(`SELECT next_invoice_number FROM companies WHERE id='${TEST_COMPANY_ID}'`)
+ const payload={id,client_id:fixtures[1].ids.clients,invoice_number:0,invoice_date:'2026-12-01',due_date:'2026-12-31',subtotal:100,vat_rate:25,vat_amount:25,total:125,original_pdf_url:'https://example.invalid/invoice.pdf'}
+ try {
+  const result=await user.rpc('import_invoice_with_client',{p_invoice:payload,p_new_client_name:null})
+  expect(result.error?.code).toBe('42501')
+  expect(sql(`SELECT count(*) FROM invoices WHERE id='${id}'`)).toBe('0')
+  expect(sql(`SELECT next_invoice_number FROM companies WHERE id='${TEST_COMPANY_ID}'`)).toBe(before)
+  const foreignBefore=sql(`SELECT next_invoice_number FROM companies WHERE id='${OTHER_COMPANY_ID}'`)
+  expect((await user.rpc('allocate_import_invoice_number',{p_company_id:OTHER_COMPANY_ID,p_requested:0})).error?.code).toBe('42501')
+  expect(sql(`SELECT next_invoice_number FROM companies WHERE id='${OTHER_COMPANY_ID}'`)).toBe(foreignBefore)
+ } finally {sql(`DELETE FROM invoices WHERE id='${id}'`)}
+})
 
-    expect(data).toEqual([])
-  })
+it('invoice import cannot attach an unverified original file',async()=>{
+ const id=randomUUID(),before=sql(`SELECT next_invoice_number FROM companies WHERE id='${TEST_COMPANY_ID}'`)
+ try {
+  const result=await user.rpc('import_invoice_with_client',{p_invoice:{id,client_id:fixtures[0].ids.clients,invoice_number:0,invoice_date:'2026-12-01',due_date:'2026-12-31',subtotal:100,vat_rate:25,vat_amount:25,total:125,original_pdf_url:'https://example.invalid/storage/v1/object/public/expenses/foreign.pdf'},p_new_client_name:null})
+  expect(result.error?.code).toBe('42501')
+  expect(sql(`SELECT count(*) FROM invoices WHERE id='${id}'`)).toBe('0')
+  expect(sql(`SELECT next_invoice_number FROM companies WHERE id='${TEST_COMPANY_ID}'`)).toBe(before)
+ } finally {sql(`DELETE FROM invoices WHERE id='${id}'; UPDATE companies SET next_invoice_number=${before} WHERE id='${TEST_COMPANY_ID}'`)}
+})
 
-  test('cannot read expenses from another company', async () => {
-    const { data } = await userClient.from('expenses').select('id').eq('company_id', OTHER_COMPANY_ID)
+it('email attachments authorize actual readable linked receipt and reject foreign receipt URL', async()=>{
+ const own=fixtures[0],foreign=fixtures[1]
+ const ownUrl=`${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/expenses/${own.ids.expenses}.pdf`
+ const foreignUrl=`${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/expenses/${foreign.ids.expenses}.pdf`
+ sql(`UPDATE expenses SET gig_id='${own.ids.gigs}',attachment_url='${ownUrl}' WHERE id='${own.ids.expenses}'; UPDATE expenses SET gig_id='${foreign.ids.gigs}',attachment_url='${foreignUrl}' WHERE id='${foreign.ids.expenses}'`)
+ try {
+  await expect(authorizeEmailAttachments(user as never,{id:own.ids.invoices,gig_id:own.ids.gigs},[ownUrl])).resolves.toBeUndefined()
+  await expect(authorizeEmailAttachments(user as never,{id:own.ids.invoices,gig_id:own.ids.gigs},[foreignUrl])).rejects.toThrow('Nothing was sent')
+  await expect(authorizeEmailAttachments(user as never,{id:own.ids.invoices,gig_id:null},[ownUrl])).rejects.toThrow('Nothing was sent')
+ } finally { sql(`UPDATE expenses SET gig_id=NULL,attachment_url=NULL WHERE id IN('${own.ids.expenses}','${foreign.ids.expenses}')`) }
+})
 
-    expect(data).toEqual([])
-  })
 
-  test('cannot read company_members from another company', async () => {
-    const { data } = await userClient.from('company_members').select('id').eq('company_id', OTHER_COMPANY_ID)
+it('reminder history follows invoice visibility and rejects foreign invoice inserts',async()=>{
+ const ownInvoice=fixtures[0].ids.invoices,foreignInvoice=fixtures[1].ids.invoices
+ const shared=randomUUID(),foreign=randomUUID()
+ try{
+  // Retain an earlier teammate sender: history remains attached to the company invoice.
+  sql(`INSERT INTO invoice_reminders(id,invoice_id,user_id,sent_to,subject,reminder_number) VALUES('${shared}','${ownInvoice}','${OTHER_USER_ID}','test@amida.example','Shared history',1),('${foreign}','${foreignInvoice}','${OTHER_USER_ID}','test@amida.example','Foreign history',1)`)
+  const own=await user.from('invoice_reminders').select('id').eq('id',shared)
+  expect(own.error).toBeNull();expect(own.data).toEqual([{id:shared}])
+  const hidden=await user.from('invoice_reminders').select('id').eq('id',foreign)
+  expect(hidden.error).toBeNull();expect(hidden.data).toEqual([])
+  const denied=await user.from('invoice_reminders').insert({invoice_id:foreignInvoice,user_id:TEST_OWNER_ID,sent_to:'test@amida.example',subject:'Forbidden',reminder_number:2}).select('id')
+  expect(denied.error?.code).toBe('42501')
+  expect(sql(`SELECT count(*) FROM invoice_reminders WHERE invoice_id='${foreignInvoice}' AND user_id='${TEST_OWNER_ID}'`)).toBe('0')
+ }finally{sql(`DELETE FROM invoice_reminders WHERE id IN('${shared}','${foreign}')`)}
+})
 
-    expect(data).toEqual([])
-  })
-
-  test('cannot read company_settings from another company', async () => {
-    const { data } = await userClient.from('company_settings').select('id').eq('company_id', OTHER_COMPANY_ID)
-
-    // RLS may return [] or null depending on table permissions
-    expect(data === null || (Array.isArray(data) && data.length === 0)).toBe(true)
-  })
-
-  test('cannot update a gig from another company', async () => {
-    expect(otherCompanyGigId).not.toBeNull()
-
-    await userClient.from('gigs').update({ project_name: 'HACKED' }).eq('id', otherCompanyGigId!)
-
-    // RLS should either return error or silently affect 0 rows
-    const { data: check } = await getAdminClient()
-      .from('gigs')
-      .select('project_name')
-      .eq('id', otherCompanyGigId!)
-      .single()
-
-    expect(check?.project_name).toBe('RLS-Test-Other-Company-Gig')
-  })
-
-  test('cannot delete a client from another company', async () => {
-    expect(otherCompanyClientId).not.toBeNull()
-
-    await userClient.from('clients').delete().eq('id', otherCompanyClientId!)
-
-    // Verify it still exists via admin client
-    const { data: check } = await getAdminClient()
-      .from('clients')
-      .select('name')
-      .eq('id', otherCompanyClientId!)
-      .single()
-
-    expect(check?.name).toBe('RLS-Test-Other-Company-Client')
-  })
-
-  test('own company data IS accessible', async () => {
-    const { data } = await userClient.from('gigs').select('id').eq('company_id', TEST_COMPANY_ID).limit(1)
-
-    // Should return at least some data (test company has gigs)
-    expect(data).not.toBeNull()
-  })
-
-  // =========================================================================
-  // Additional table isolation tests
-  // =========================================================================
-
-  test('cannot read gig_types from another company', async () => {
-    const { data } = await userClient.from('gig_types').select('id, name').eq('company_id', OTHER_COMPANY_ID)
-
-    expect(data).toEqual([])
-  })
-
-  test('cannot read positions from another company', async () => {
-    const { data } = await userClient.from('positions').select('id, name').eq('company_id', OTHER_COMPANY_ID)
-
-    expect(data).toEqual([])
-  })
-
-  test('cannot read gig_dates from another company', async () => {
-    const { data } = await userClient.from('gig_dates').select('id, date').eq('company_id', OTHER_COMPANY_ID)
-
-    expect(data).toEqual([])
-  })
-
-  test('cannot read gig_dates by ID from another company', async () => {
-    expect(otherCompanyGigDateId).not.toBeNull()
-
-    const { data } = await userClient.from('gig_dates').select('id, date').eq('id', otherCompanyGigDateId!)
-
-    expect(data).toEqual([])
-  })
-
-  test('cannot read subscriptions from another company', async () => {
-    // Subscriptions are scoped by company_id OR user_id = auth.uid()
-    // A user from Company A should not see Company B's subscription
-    const { data } = await userClient.from('subscriptions').select('id, plan').eq('company_id', OTHER_COMPANY_ID)
-
-    expect(data).toEqual([])
-  })
-
-  test('cannot read subscriptions by another user_id', async () => {
-    // Even filtering by user_id, RLS should block access to other users' subs
-    const { data } = await userClient.from('subscriptions').select('id, plan').eq('user_id', OTHER_USER_ID)
-
-    expect(data).toEqual([])
-  })
-
-  test('cannot read contacts from another company', async () => {
-    const { data } = await userClient.from('contacts').select('id, name').eq('company_id', OTHER_COMPANY_ID)
-
-    expect(data).toEqual([])
-  })
-
-  test('cannot read contacts by ID from another company', async () => {
-    expect(otherCompanyContactId).not.toBeNull()
-
-    const { data } = await userClient.from('contacts').select('id, name').eq('id', otherCompanyContactId!)
-
-    expect(data).toEqual([])
-  })
-
-  // =========================================================================
-  // Cross-tenant INSERT protection
-  // =========================================================================
-
-  test('cannot INSERT a gig into another company', async () => {
-    const admin = getAdminClient()
-    // Create a temporary gig_type in the test company (needed for FK)
-    const { data: gt } = await admin
-      .from('gig_types')
-      .insert({ name: 'RLS-Test-Temp-GigType', vat_rate: 0, company_id: TEST_COMPANY_ID })
-      .select('id')
-      .single()
-
-    expect(gt).not.toBeNull()
-
-    try {
-      const { data } = await userClient
-        .from('gigs')
-        .insert({
-          date: '2099-12-31',
-          gig_type_id: gt!.id,
-          project_name: 'RLS-Insert-Attack-Gig',
-          company_id: OTHER_COMPANY_ID,
-          status: 'accepted',
-        })
-        .select('id')
-        .single()
-
-      // RLS WITH CHECK should block this insert
-      // Either we get an error or the insert silently fails
-      if (data?.id) {
-        // If somehow inserted, clean up and fail
-        await admin.from('gigs').delete().eq('id', data.id)
-        expect.fail('INSERT into another company should have been blocked by RLS')
-      } else {
-        // Expected: error or null data
-        expect(data).toBeNull()
-      }
-    } finally {
-      // Clean up the temporary gig_type
-      if (gt?.id) await admin.from('gig_types').delete().eq('id', gt.id)
-    }
-  })
-
-  test('cannot INSERT a gig_type into another company', async () => {
-    const { data } = await userClient
-      .from('gig_types')
-      .insert({
-        name: 'RLS-Insert-Attack-GigType',
-        vat_rate: 0,
-        company_id: OTHER_COMPANY_ID,
-      })
-      .select('id')
-      .single()
-
-    if (data?.id) {
-      await getAdminClient().from('gig_types').delete().eq('id', data.id)
-      expect.fail('INSERT into another company should have been blocked by RLS')
-    } else {
-      expect(data).toBeNull()
-    }
-  })
-
-  test('cannot INSERT a position into another company', async () => {
-    const { data } = await userClient
-      .from('positions')
-      .insert({
-        name: 'RLS-Insert-Attack-Position',
-        company_id: OTHER_COMPANY_ID,
-      })
-      .select('id')
-      .single()
-
-    if (data?.id) {
-      await getAdminClient().from('positions').delete().eq('id', data.id)
-      expect.fail('INSERT into another company should have been blocked by RLS')
-    } else {
-      expect(data).toBeNull()
-    }
-  })
-
-  test('cannot INSERT a client into another company', async () => {
-    const { data } = await userClient
-      .from('clients')
-      .insert({
-        name: 'RLS-Insert-Attack-Client',
-        company_id: OTHER_COMPANY_ID,
-      })
-      .select('id')
-      .single()
-
-    if (data?.id) {
-      await getAdminClient().from('clients').delete().eq('id', data.id)
-      expect.fail('INSERT into another company should have been blocked by RLS')
-    } else {
-      expect(data).toBeNull()
-    }
-  })
-
-  // =========================================================================
-  // Cross-tenant UPDATE/DELETE protection on new tables
-  // =========================================================================
-
-  test('cannot update a gig_type from another company', async () => {
-    expect(otherCompanyGigTypeId).not.toBeNull()
-
-    await userClient.from('gig_types').update({ name: 'HACKED-GigType' }).eq('id', otherCompanyGigTypeId!)
-
-    // Verify unchanged via admin
-    const { data: check } = await getAdminClient()
-      .from('gig_types')
-      .select('name')
-      .eq('id', otherCompanyGigTypeId!)
-      .single()
-
-    expect(check?.name).toBe('RLS-Test-Other-GigType')
-  })
-
-  test('cannot delete a position from another company', async () => {
-    expect(otherCompanyPositionId).not.toBeNull()
-
-    await userClient.from('positions').delete().eq('id', otherCompanyPositionId!)
-
-    // Verify it still exists via admin
-    const { data: check } = await getAdminClient()
-      .from('positions')
-      .select('name')
-      .eq('id', otherCompanyPositionId!)
-      .single()
-
-    expect(check?.name).toBe('RLS-Test-Other-Position')
-  })
-
-  test('cannot update a contact from another company', async () => {
-    expect(otherCompanyContactId).not.toBeNull()
-
-    await userClient.from('contacts').update({ name: 'HACKED-Contact' }).eq('id', otherCompanyContactId!)
-
-    // Verify unchanged via admin
-    const { data: check } = await getAdminClient()
-      .from('contacts')
-      .select('name')
-      .eq('id', otherCompanyContactId!)
-      .single()
-
-    expect(check?.name).toBe('RLS-Test-Other-Contact')
-  })
+it('allocates reminder numbers atomically and replays one accepted message without duplicate history',async()=>{
+ const invoice=fixtures[0].ids.invoices,marker=randomUUID()
+ const service=createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!,process.env.SUPABASE_SERVICE_ROLE_KEY!,{auth:{persistSession:false}})
+ const payload=(suffix:string)=>({p_user_id:TEST_OWNER_ID,p_invoice_id:invoice,p_provider_message_id:marker+'-'+suffix,p_sent_to:'test@amida.example',p_subject:'Atomic reminder',p_message:null})
+ const baseline=Number(sql(`SELECT coalesce(max(reminder_number),0) FROM invoice_reminders WHERE invoice_id='${invoice}'`))
+ try{
+  const results=await Promise.all(Array.from({length:12},(_,i)=>service.rpc('record_accepted_reminder',payload(String(i)))))
+  for(const result of results)expect(result.error).toBeNull()
+  expect(results.map(r=>r.data.reminder_number).sort((a,b)=>a-b)).toEqual(Array.from({length:12},(_,i)=>baseline+i+1))
+  const same=await Promise.all(Array.from({length:12},()=>service.rpc('record_accepted_reminder',payload('same'))))
+  for(const result of same)expect(result.error).toBeNull()
+  expect(new Set(same.map(r=>r.data.id)).size).toBe(1)
+  expect(same.filter(r=>!r.data.replayed)).toHaveLength(1)
+  expect(same.every(r=>r.data.reminder_number===baseline+13)).toBe(true)
+  const mismatch=await service.rpc('record_accepted_reminder',{...payload('same'),p_subject:'Changed payload'})
+  expect(mismatch.error?.code).toBe('22023')
+  const foreign=await service.rpc('record_accepted_reminder',{...payload('foreign'),p_user_id:OTHER_USER_ID})
+  expect(foreign.error?.code).toBe('42501')
+  const browser=await user.rpc('record_accepted_reminder',payload('browser'))
+  expect(browser.error?.code).toBe('42501')
+  expect(sql(`SELECT count(*) FROM invoice_reminders WHERE provider_message_id LIKE '${marker}-%'`)).toBe('13')
+ }finally{sql(`DELETE FROM invoice_reminders WHERE provider_message_id LIKE '${marker}-%'`)}
 })

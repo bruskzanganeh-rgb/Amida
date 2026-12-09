@@ -1,5 +1,6 @@
 'use client'
 
+import styles from './gig-attachments.module.css'
 import { useState, useEffect, useRef } from 'react'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -55,12 +56,12 @@ function AttachmentRow({
   const category = attachment.category || 'gig_info'
 
   return (
-    <div className="flex items-center justify-between p-2 border rounded-lg bg-gray-50 dark:bg-muted hover:bg-gray-100 dark:hover:bg-muted/70 transition-colors">
+    <div className={`${styles.row} flex items-center justify-between p-2 border rounded-lg bg-gray-50 dark:bg-muted hover:bg-gray-100 dark:hover:bg-muted/70 transition-colors`}>
       <div className="flex items-center gap-2 min-w-0 flex-1">
         <FileText className="h-4 w-4 text-red-500 flex-shrink-0" />
-        <p className="text-sm font-medium truncate min-w-0 flex-1">{attachment.file_name}</p>
+        <p className={`${styles.filename} text-sm font-medium truncate min-w-0 flex-1`} title={attachment.file_name}>{attachment.file_name}</p>
       </div>
-      <div className="flex items-center gap-1 flex-shrink-0">
+      <div className={`${styles.actions} flex items-center gap-1 flex-shrink-0`}>
         <Select
           value={category}
           onValueChange={(value) => onCategoryChange(attachment, value as AttachmentCategory)}
@@ -134,11 +135,6 @@ export function GigAttachments({ gigId, disabled }: GigAttachmentsProps) {
     schedule: t('schedule'),
   }
 
-  useEffect(() => {
-    loadAttachments()
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadAttachments uses gigId which is already in deps
-  }, [gigId])
-
   async function loadAttachments() {
     try {
       setLoading(true)
@@ -151,6 +147,12 @@ export function GigAttachments({ gigId, disabled }: GigAttachmentsProps) {
       setLoading(false)
     }
   }
+
+
+  useEffect(() => {
+    loadAttachments()
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadAttachments uses gigId which is already in deps
+  }, [gigId])
 
   async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
     const files = e.target.files

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { verifyAdmin } from '@/lib/admin'
 import { logActivity } from '@/lib/activity'
+import { initializeAdminUser, registerAdminSetup, resolveRejectedAdminSetup } from '@/lib/admin-user-setup'
 import { createUserSchema } from '@/lib/schemas/admin'
 
 export async function GET() {
@@ -199,6 +200,12 @@ export async function POST(request: Request) {
   }
   const { email, password, company_name, full_name, mode } = parsed.data
 
+  const requestId = crypto.randomUUID()
+  const recorded = await registerAdminSetup(supabase, {
+    requestId, adminId: userId, email, mode, companyName: company_name,
+  })
+  if (!recorded) return NextResponse.json({ error: 'Account setup could not be recorded. No account was created.' }, { status: 503 })
+
   let newUserId: string
 
   if (mode === 'create') {
@@ -206,42 +213,34 @@ export async function POST(request: Request) {
       email,
       password,
       email_confirm: true,
-      user_metadata: full_name ? { full_name } : undefined,
+      user_metadata: { ...(full_name ? { full_name } : {}), amida_admin_request_id: requestId },
     })
     if (error || !newUser.user) {
+      await resolveRejectedAdminSetup(supabase, requestId, userId, error)
       return NextResponse.json({ error: error?.message || 'Failed to create user' }, { status: 500 })
     }
     newUserId = newUser.user.id
   } else {
     const { data: invited, error } = await supabase.auth.admin.inviteUserByEmail(email, {
       redirectTo: `${process.env.NEXT_PUBLIC_APP_URL || 'https://amida.babalisk.com'}/auth/confirm`,
-      data: full_name ? { full_name } : undefined,
+      data: { ...(full_name ? { full_name } : {}), amida_admin_request_id: requestId },
     })
     if (error || !invited.user) {
+      await resolveRejectedAdminSetup(supabase, requestId, userId, error)
       return NextResponse.json({ error: error?.message || 'Failed to invite user' }, { status: 500 })
     }
     newUserId = invited.user.id
   }
 
-  // Create company_settings (all NOT NULL text columns need empty-string defaults)
-  await supabase.from('company_settings').insert({
-    user_id: newUserId,
-    company_name: company_name || '',
-    org_number: '',
-    address: '',
-    email,
-    phone: '',
-    bank_account: '',
-    base_currency: 'SEK',
-    onboarding_completed: false,
+  const configured = await initializeAdminUser(supabase, {
+    adminId: userId, userId: newUserId, email, companyName: company_name,
   })
-
-  // Create subscription (free plan)
-  await supabase.from('subscriptions').insert({
-    user_id: newUserId,
-    plan: 'free',
-    status: 'active',
-  })
+  if (!configured) {
+    return NextResponse.json({
+      error: 'Authentication was created, but account setup could not be confirmed. Do not create another account; setup needs recovery.',
+      setupIncomplete: true, userId: newUserId,
+    }, { status: 503 })
+  }
 
   await logActivity({
     userId,

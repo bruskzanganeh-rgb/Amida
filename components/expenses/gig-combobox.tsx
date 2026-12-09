@@ -99,7 +99,7 @@ export function GigCombobox({ gigs, value, onValueChange, disabled = false }: Gi
           role="combobox"
           aria-expanded={open}
           disabled={disabled}
-          className="w-full justify-between font-normal"
+          className="w-full justify-between font-normal h-11 md:h-9 text-[16px] md:text-sm"
         >
           <span className="truncate">{value === 'none' ? t('noGig') : displayValue}</span>
           <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />

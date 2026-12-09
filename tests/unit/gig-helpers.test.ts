@@ -73,3 +73,7 @@ describe('gigHasPassed', () => {
     expect(gigHasPassed(gig({ end_date: null, date: '2000-01-01T00:00:00+00:00' }))).toBe(true)
   })
 })
+
+it.each([{start_date:null,end_date:null},{start_date:null},{end_date:null}])('legacy multi-day record without range does not crash: %j',dates=>{
+ expect(formatGigDates(gig({total_days:3,...dates}),enUS)).toBe(formatGigDates(gig({total_days:1}),enUS))
+})

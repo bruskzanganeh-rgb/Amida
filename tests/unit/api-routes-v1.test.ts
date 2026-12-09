@@ -46,6 +46,12 @@ vi.mock('@/lib/expenses/categories', () => ({
   EXPENSE_CATEGORIES: ['transport', 'software', 'supplies', 'other'],
 }))
 
+vi.mock('@/lib/currency/exchange', async importOriginal => ({
+  ...await importOriginal<typeof import('@/lib/currency/exchange')>(),
+  getRateServer: vi.fn(),
+}))
+
+import { getRateServer } from '@/lib/currency/exchange'
 import { validateApiKey, requireScope } from '@/lib/api-auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { createAdminClient } from '@/lib/supabase/admin'
@@ -69,6 +75,7 @@ function chainMock(data: unknown = null, error: unknown = null, count = 0) {
     'delete',
     'eq',
     'neq',
+    'is',
     'in',
     'gte',
     'lte',
@@ -247,6 +254,25 @@ describe('POST /api/v1/gigs', () => {
     expect(res.status).toBe(400)
   })
 
+  it.each([
+    [{ data: null, error: null }, 500],
+    [{ data: {}, error: null }, 500],
+    [{ data: { id: 1 }, error: null }, 500],
+    [{ data: null, error: { code: 'P0004' } }, 500],
+    [{ data: null, error: { code: '42501' } }, 403],
+    [{ data: null, error: { code: '23505' } }, 400],
+  ])('does not report an unconfirmed or rejected transaction as created', async (result, status) => {
+    mockAuthSuccess()
+    vi.mocked(createGigSchema.safeParse).mockReturnValue({success:true,data:{gig_type_id:'gt1',dates:['2026-01-01'],status:'accepted',currency:'SEK'}} as never)
+    const rpc=vi.fn().mockResolvedValue(result)
+    vi.mocked(createAdminClient).mockReturnValue({rpc} as never)
+    const {POST}=await import('@/app/api/v1/gigs/route')
+    const res=await POST(new Request('http://localhost/api/v1/gigs',{method:'POST',headers:{authorization:'Bearer ak_test'},body:'{}'}) as never)
+    expect(res.status).toBe(status)
+    expect(rpc).toHaveBeenCalledOnce()
+    expect(rpc).toHaveBeenCalledWith('create_api_gig_with_dates',{p_user_id:'user-1',p_gig:{gig_type_id:'gt1',status:'accepted',currency:'SEK'},p_dates:['2026-01-01']})
+  })
+
   it('creates gig on happy path', async () => {
     vi.mocked(rateLimit).mockReturnValue({ success: true, remaining: 10 })
     mockAuthSuccess()
@@ -255,19 +281,7 @@ describe('POST /api/v1/gigs', () => {
       data: { gig_type_id: 'gt1', dates: ['2026-01-01'], fee: 1000, status: 'tentative' },
     } as never)
 
-    let callCount = 0
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockImplementation(() => {
-        callCount++
-        if (callCount === 1) return chainMock({ company_id: 'c1' }) // membership
-        if (callCount === 2) return chainMock({ id: 'gig-1' }) // gig insert
-        if (callCount === 3) {
-          // gig_dates insert
-          return { insert: vi.fn().mockResolvedValue({ error: null }) }
-        }
-        return chainMock({ id: 'gig-1', project_name: 'Test' }) // full gig fetch
-      }),
-    } as never)
+    vi.mocked(createAdminClient).mockReturnValue({ rpc: vi.fn().mockResolvedValue({data:{id:'gig-1',gig_dates:[{date:'2026-01-01'}]},error:null}) } as never)
 
     const { POST } = await import('@/app/api/v1/gigs/route')
     const req = new Request('http://localhost/api/v1/gigs', {
@@ -503,7 +517,7 @@ describe('GET /api/v1/expenses', () => {
 
     const ch = chainMock([{ id: 'e1', supplier: 'Store', amount: 100 }], null, 1)
     vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(ch),
+      from: vi.fn((table: string) => table === 'company_members' ? chainMock({ company_id: 'company-1' }) : table === 'companies' ? chainMock({ gig_visibility: 'shared' }) : ch),
     } as never)
 
     const { GET } = await import('@/app/api/v1/expenses/route')
@@ -515,6 +529,8 @@ describe('GET /api/v1/expenses', () => {
     const body = await res.json()
     expect(body.success).toBe(true)
     expect(body.data.expenses).toHaveLength(1)
+    expect(ch.eq).toHaveBeenCalledWith('company_id', 'company-1')
+    expect(ch.eq).toHaveBeenCalledWith('user_id', 'user-1')
   })
 })
 
@@ -530,7 +546,7 @@ describe('POST /api/v1/expenses', () => {
     // The route uses a local zod schema, so we need to provide valid data
     // that would pass the real schema. We'll mock at the DB level.
     vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(chainMock({ id: 'e-new', supplier: 'Test', amount: 50 })),
+      from: vi.fn((table: string) => chainMock(table === 'company_members' ? { company_id: 'company-1' } : table === 'companies' ? { base_currency: 'SEK' } : { id: 'e-new', supplier: 'Test', amount: 50 })),
     } as never)
 
     const { POST } = await import('@/app/api/v1/expenses/route')
@@ -541,6 +557,71 @@ describe('POST /api/v1/expenses', () => {
     })
     const res = await POST(req as never)
     expect(res.status).toBe(201)
+  })
+
+  it.each([
+    ['removed or missing member', null, null, { base_currency: 'SEK' }, 403],
+    ['membership read failure', null, { message: 'unavailable' }, { base_currency: 'SEK' }, 503],
+    ['unknown company currency', { company_id: 'company-1' }, null, { base_currency: 'XXX' }, 503],
+  ])('does not insert for %s', async (_label, membership, error, company, status) => {
+    mockAuthSuccess()
+    const expense = chainMock()
+    const member = chainMock(membership, error)
+    vi.mocked(createAdminClient).mockReturnValue({
+      from: vi.fn((table: string) => table === 'company_members' ? member : table === 'companies' ? chainMock(company) : expense),
+    } as never)
+    const { POST } = await import('@/app/api/v1/expenses/route')
+    const res = await POST(new Request('http://localhost/api/v1/expenses', {
+      method: 'POST', body: JSON.stringify({ date: '2026-01-02', supplier: 'Test', amount: 30 }),
+    }) as never)
+    expect(res.status).toBe(status)
+    expect(member.is).toHaveBeenCalledWith('removed_at', null)
+    expect(expense.insert).not.toHaveBeenCalled()
+  })
+
+  it.each(['failure', 'invalid', 'valid'])('handles foreign conversion: %s', async mode => {
+    mockAuthSuccess()
+    const expense = chainMock({ id: 'created' })
+    vi.mocked(createAdminClient).mockReturnValue({
+      from: vi.fn((table: string) => table === 'company_members' ? chainMock({ company_id: 'company-1' }) : table === 'companies' ? chainMock({ base_currency: 'SEK' }) : expense),
+    } as never)
+    if (mode === 'failure') vi.mocked(getRateServer).mockRejectedValueOnce(new Error('offline'))
+    else vi.mocked(getRateServer).mockResolvedValueOnce(mode === 'valid' ? 11 : NaN)
+    const { POST } = await import('@/app/api/v1/expenses/route')
+    const res = await POST(new Request('http://localhost/api/v1/expenses', {
+      method: 'POST', body: JSON.stringify({ date: '2026-01-02', supplier: 'Test', amount: 30, currency: 'EUR', amount_base: 999, company_id: 'wrong' }),
+    }) as never)
+    expect(res.status).toBe(mode === 'valid' ? 201 : 503)
+    if (mode === 'valid') expect(expense.insert).toHaveBeenCalledWith(expect.objectContaining({ company_id: 'company-1', amount_base: 330, currency: 'EUR', user_id: 'user-1' }))
+    else expect(expense.insert).not.toHaveBeenCalled()
+  })
+
+  it.each(['personal', 'shared', 'denied', 'error'])('checks linked gig access: %s', async mode => {
+    mockAuthSuccess()
+    const expense = chainMock({ id: 'created' })
+    const gig = chainMock(mode === 'denied' ? null : { id: 'gig' }, mode === 'error' ? { message: 'offline' } : null)
+    vi.mocked(createAdminClient).mockReturnValue({
+      from: vi.fn((table: string) => table === 'company_members' ? chainMock({ company_id: 'company-1' }) : table === 'companies' ? chainMock({ base_currency: 'SEK', gig_visibility: mode === 'shared' ? 'shared' : 'personal' }) : table === 'gigs' ? gig : expense),
+    } as never)
+    const { POST } = await import('@/app/api/v1/expenses/route')
+    const res = await POST(new Request('http://localhost/api/v1/expenses', {
+      method: 'POST', body: JSON.stringify({ date: '2026-01-02', supplier: 'Test', amount: 30, gig_id: '11111111-1111-4111-8111-111111111111' }),
+    }) as never)
+    expect(gig.eq).toHaveBeenCalledWith('company_id', 'company-1')
+    if (mode === 'shared') expect(gig.eq).not.toHaveBeenCalledWith('user_id', 'user-1')
+    else expect(gig.eq).toHaveBeenCalledWith('user_id', 'user-1')
+    expect(res.status).toBe(mode === 'denied' ? 404 : mode === 'error' ? 503 : 201)
+    if (mode === 'denied' || mode === 'error') expect(expense.insert).not.toHaveBeenCalled()
+  })
+
+  it.each([{ date: '2026-02-31' }, { currency: 'XXX' }])('rejects invalid date or currency %j', async invalid => {
+    mockAuthSuccess()
+    const { POST } = await import('@/app/api/v1/expenses/route')
+    const res = await POST(new Request('http://localhost/api/v1/expenses', {
+      method: 'POST', body: JSON.stringify({ date: '2026-01-02', supplier: 'Test', amount: 30, ...invalid }),
+    }) as never)
+    expect(res.status).toBe(400)
+    expect(createAdminClient).not.toHaveBeenCalled()
   })
 
   it('returns 400 for invalid expense data', async () => {
@@ -554,5 +635,31 @@ describe('POST /api/v1/expenses', () => {
     })
     const res = await POST(req as never)
     expect(res.status).toBe(400)
+  })
+})
+
+
+describe('API v1 gig deletion confirmation', () => {
+  beforeEach(() => { vi.clearAllMocks(); mockAuthSuccess() })
+
+  it.each([
+    [{ id: 'gig-1' }, null, 200],
+    [null, null, 404],
+    [{ id: 'different' }, null, 404],
+    [null, { message: 'foreign key constraint' }, 500],
+  ])('requires the scoped deleted row (%j)', async (data, error, status) => {
+    const chain = chainMock(data, error)
+    const from = vi.fn().mockReturnValue(chain)
+    vi.mocked(createAdminClient).mockReturnValue({ from } as never)
+    const { DELETE } = await import('@/app/api/v1/gigs/[id]/route')
+    const response = await DELETE(new Request('http://localhost/api/v1/gigs/gig-1', {
+      method: 'DELETE', headers: { authorization: 'Bearer test-key' },
+    }) as never, { params: Promise.resolve({ id: 'gig-1' }) })
+    expect(response.status).toBe(status)
+    expect(from).toHaveBeenCalledTimes(1)
+    expect(from).toHaveBeenCalledWith('gigs')
+    expect(chain.delete).toHaveBeenCalledTimes(1)
+    expect(chain.eq).toHaveBeenCalledWith('id', 'gig-1')
+    expect(chain.eq).toHaveBeenCalledWith('user_id', 'user-1')
   })
 })

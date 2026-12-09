@@ -3,6 +3,8 @@
 import { useState } from 'react'
 import useSWR from 'swr'
 import { createClient } from '@/lib/supabase/client'
+import { confirmedWrite } from '@/lib/confirmed-write'
+import { useCompany } from '@/lib/hooks/use-company'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -55,11 +57,12 @@ export function ApiKeysSettings() {
   const [keyToDelete, setKeyToDelete] = useState<string | null>(null)
 
   const supabase = createClient()
+  const { userId } = useCompany()
 
-  const { data: keys = [], mutate } = useSWR<ApiKey[]>(
-    'api-keys',
+  const { data: keys = [], mutate, isLoading, error: loadError } = useSWR<ApiKey[]>(
+    userId ? ['api-keys', userId] : null,
     async () => {
-      const { data, error } = await supabase.from('api_keys').select('*').order('created_at', { ascending: false })
+      const { data, error } = await supabase.from('api_keys').select('id,name,key_prefix,scopes,created_at,last_used_at,is_active').order('created_at', { ascending: false })
       if (error) throw error
       return (data || []) as ApiKey[]
     },
@@ -96,14 +99,14 @@ export function ApiKeysSettings() {
         .map((b) => b.toString(16).padStart(2, '0'))
         .join('')
 
-      const { error } = await supabase.from('api_keys').insert({
+      const { data, error } = await supabase.from('api_keys').insert({
         name: newKeyName.trim(),
         key_hash: keyHash,
         key_prefix: keyPrefix,
         scopes: selectedScopes,
-      })
+      }).select('id').single()
 
-      if (error) throw error
+      if (error || !data?.id) throw error || new Error('API key creation not confirmed')
 
       setGeneratedKey(apiKey)
       setNewKeyName('')
@@ -119,9 +122,9 @@ export function ApiKeysSettings() {
   }
 
   async function deleteKey(id: string) {
-    const { error } = await supabase.from('api_keys').delete().eq('id', id)
+    const saved = await confirmedWrite(() => supabase.from('api_keys').delete().eq('id', id).select('id').single(), 'id', id)
 
-    if (error) {
+    if (!saved) {
       toast.error('Failed to delete API key')
     } else {
       mutate()
@@ -163,7 +166,14 @@ export function ApiKeysSettings() {
           </div>
         </CardHeader>
         <CardContent>
-          {keys.length === 0 ? (
+          {loadError ? (
+            <div role="alert" className="space-y-2 py-4">
+              <p>Could not load API keys.</p>
+              <Button variant="outline" onClick={() => mutate()}>Try again</Button>
+            </div>
+          ) : isLoading || !userId ? (
+            <p role="status" className="py-4 text-muted-foreground">Loading API keys…</p>
+          ) : keys.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground">
               <Key className="h-12 w-12 mx-auto mb-4 opacity-50" />
               <p>No API keys yet.</p>
@@ -198,6 +208,7 @@ export function ApiKeysSettings() {
                     variant="ghost"
                     size="icon"
                     className="shrink-0"
+                    aria-label="Delete API key"
                     onClick={() => {
                       setKeyToDelete(key.id)
                       setDeleteConfirmOpen(true)
@@ -319,7 +330,7 @@ export function ApiKeysSettings() {
             </div>
 
             <div className="bg-muted/50 p-3 rounded-lg">
-              <p className="text-xs text-muted-foreground mb-1">Usage example:</p>
+              <p className="text-xs text-muted-foreground mb-1">Summary example (requires Read Gigs, Read Invoices and Read Expenses):</p>
               <code className="text-xs break-all">
                 curl -H &quot;Authorization: Bearer {generatedKey?.substring(0, 15)}...&quot;{' '}
                 {typeof window !== 'undefined' ? window.location.origin : ''}/api/v1/summary

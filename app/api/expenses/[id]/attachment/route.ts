@@ -1,3 +1,7 @@
+import { confirmReceiptReplacement } from '@/lib/expenses/confirm-receipt-replacement'
+import { runAccountExternalOperation } from '@/lib/account-external-operation'
+import { retryReceiptCleanup } from '@/lib/expenses/retry-receipt-cleanup'
+import { retireReceiptFile } from '@/lib/expenses/retire-receipt-file'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
@@ -5,15 +9,12 @@ import { checkStorageQuota } from '@/lib/usage'
 import { yearFromDateString } from '@/lib/dates'
 import { isValidReceiptFile } from '@/lib/upload/file-validation'
 
-// Extrahera filsökväg från public URL
+import { deletionFile } from '@/lib/account-deletion-files'
+
 function extractFilePath(attachmentUrl: string): string | null {
   try {
-    const url = new URL(attachmentUrl)
-    const pathParts = url.pathname.split('/storage/v1/object/public/expenses/')
-    if (pathParts.length > 1) {
-      return pathParts[1]
-    }
-    return null
+    if (!attachmentUrl.includes('/')) return null
+    return deletionFile({ bucket: 'expenses', value: attachmentUrl }, process.env.NEXT_PUBLIC_SUPABASE_URL!)?.path ?? null
   } catch {
     return null
   }
@@ -52,9 +53,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       return NextResponse.json({ error: 'Could not read file path' }, { status: 400 })
     }
 
-    // Skapa signerad URL - needs service role for storage
-    const serviceSupabase = createAdminClient()
-    const { data: signedData, error: signError } = await serviceSupabase.storage
+    // Sign with the same user session so storage also checks the exact object.
+    const { data: signedData, error: signError } = await supabase.storage
       .from('expenses')
       .createSignedUrl(filePath, 3600)
 
@@ -99,20 +99,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: validation.error || 'Invalid file' }, { status: 400 })
     }
 
-    // Check storage quota
-    const quota = await checkStorageQuota(user.id)
-    if (!quota.allowed) {
-      return NextResponse.json(
-        { error: 'Storage quota exceeded. Upgrade your plan for more storage.' },
-        { status: 403 },
-      )
-    }
-
     // Hämta befintlig expense via RLS-klienten — den scopar till användarens
     // company (utgifter är delade), så kollegors kvitton kan också hanteras.
     const { data: expense, error: fetchError } = await supabase
       .from('expenses')
-      .select('attachment_url, date')
+      .select('attachment_url, date, user_id, company_id')
       .eq('id', id)
       .single()
 
@@ -120,13 +111,13 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Expense not found' }, { status: 404 })
     }
 
-    // Ta bort gammal fil om den finns
-    if (expense.attachment_url) {
-      const oldPath = extractFilePath(expense.attachment_url)
-      if (oldPath) {
-        await serviceSupabase.storage.from('expenses').remove([oldPath])
-      }
+    if (!expense.user_id || !expense.company_id) {
+      return NextResponse.json({error: 'Could not verify receipt storage owner'}, {status: 503})
     }
+    const storageOwner = expense.user_id
+    const companyId = expense.company_id
+    const quota = await checkStorageQuota(storageOwner, file.size)
+    if (!quota.allowed) return NextResponse.json({error: 'Storage quota exceeded. Upgrade your plan for more storage.'}, {status: 403})
 
     // Ladda upp ny fil
     const fileExt = file.name.split('.').pop() || 'jpg'
@@ -137,36 +128,53 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const arrayBuffer = await file.arrayBuffer()
     const buffer = Buffer.from(arrayBuffer)
 
-    const { error: uploadError } = await serviceSupabase.storage.from('expenses').upload(filePath, buffer, {
+    return await runAccountExternalOperation<NextResponse>(serviceSupabase, storageOwner, 'storage', async ({reserveStorage, recordFile, confirmReceiptUpload}) => {
+    if (!(await reserveStorage(buffer.length, quota.limitBytes))) {
+      return {value: NextResponse.json({error: 'Storage quota exceeded. Upgrade your plan for more storage.'}, {status:403}), confirmed:true}
+    }
+    await recordFile(companyId, 'expenses', filePath)
+    const { error: uploadError } = await Promise.resolve(serviceSupabase.storage.from('expenses').upload(filePath, buffer, {
       contentType: file.type,
       upsert: false,
-    })
+    })).catch(() => ({error:{message:'Upload response unavailable'}}))
 
     if (uploadError) {
       console.error('Upload error:', uploadError)
-      return NextResponse.json({ error: 'Could not upload file' }, { status: 500 })
+      return {value: NextResponse.json({ error: 'Could not confirm receipt upload. Check the expense before retrying.', saveUncertain:true }, { status: 502 }), confirmed:false}
     }
 
     // Hämta public URL
+    await confirmReceiptUpload()
     const { data: urlData } = serviceSupabase.storage.from('expenses').getPublicUrl(filePath)
 
     // Uppdatera expense med ny attachment_url och file_size
-    const { error: updateError } = await supabase
+    let update = supabase
       .from('expenses')
       .update({ attachment_url: urlData.publicUrl, file_size: buffer.length })
       .eq('id', id)
 
-    if (updateError) {
+    // Do not overwrite another replacement/detach that happened during upload.
+    update = expense.attachment_url === null
+      ? update.is('attachment_url', null)
+      : update.eq('attachment_url', expense.attachment_url)
+    const { data: updatedExpense, error: updateError } = await Promise.resolve(update.select('id').single()).catch(() => ({data:null,error:{message:'Save response unavailable'}}))
+
+    if ((updateError || !updatedExpense) && !(await confirmReceiptReplacement(serviceSupabase, {expenseId:id,userId:storageOwner,companyId,url:urlData.publicUrl,bytes:buffer.length}))) {
       console.error('Update error:', updateError)
-      return NextResponse.json({ error: 'Could not update expense' }, { status: 500 })
+      return {value: NextResponse.json({ error: 'Could not confirm receipt replacement. Check the expense before retrying.', saveUncertain:true }, { status: 503 }), confirmed:false}
     }
 
-    // Returnera signerad URL för visning
-    const { data: signedData } = await serviceSupabase.storage.from('expenses').createSignedUrl(filePath, 3600)
+    const cleanup = await retireReceiptFile(serviceSupabase, expense.attachment_url, process.env.NEXT_PUBLIC_SUPABASE_URL!)
+    await retryReceiptCleanup(serviceSupabase, user.id, process.env.NEXT_PUBLIC_SUPABASE_URL!, expense.attachment_url)
 
-    return NextResponse.json({
+    // Returnera signerad URL för visning
+    const { data: signedData } = await Promise.resolve(serviceSupabase.storage.from('expenses').createSignedUrl(filePath, 3600)).catch(() => ({data:null}))
+
+    return {value: NextResponse.json({
       success: true,
       url: signedData?.signedUrl || urlData.publicUrl,
+      cleanupPending: cleanup === 'pending',
+    }), confirmed:true}
     })
   } catch (error) {
     console.error('Attachment POST error:', error)
@@ -204,25 +212,20 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
       return NextResponse.json({ error: 'No receipt image to delete' }, { status: 404 })
     }
 
-    // Ta bort fil från storage
-    const filePath = extractFilePath(expense.attachment_url)
-    if (filePath) {
-      const { error: removeError } = await serviceSupabase.storage.from('expenses').remove([filePath])
-
-      if (removeError) {
-        console.error('Remove error:', removeError)
-      }
-    }
-
     // Uppdatera expense - ta bort attachment_url
-    const { error: updateError } = await supabase.from('expenses').update({ attachment_url: null }).eq('id', id)
+    const { data: updatedExpense, error: updateError } = await supabase.from('expenses')
+      .update({ attachment_url: null, file_size: null }).eq('id', id)
+      .eq('attachment_url', expense.attachment_url).select('id').single()
 
-    if (updateError) {
+    if (updateError || !updatedExpense) {
       console.error('Update error:', updateError)
       return NextResponse.json({ error: 'Could not update expense' }, { status: 500 })
     }
 
-    return NextResponse.json({ success: true })
+    const cleanup = await retireReceiptFile(serviceSupabase, expense.attachment_url, process.env.NEXT_PUBLIC_SUPABASE_URL!)
+    await retryReceiptCleanup(serviceSupabase, user.id, process.env.NEXT_PUBLIC_SUPABASE_URL!, expense.attachment_url)
+
+    return NextResponse.json({ success: true, cleanupPending: cleanup === 'pending' })
   } catch (error) {
     console.error('Attachment DELETE error:', error)
     return NextResponse.json({ error: 'An error occurred' }, { status: 500 })

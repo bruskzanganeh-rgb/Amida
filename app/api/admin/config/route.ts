@@ -23,16 +23,18 @@ export async function PUT(request: Request) {
   if (auth instanceof NextResponse) return auth
   const { supabase } = auth
 
-  const body = await request.json()
-  const parsed = configSchema.safeParse(body)
-  if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 })
+  const body = await request.json().catch(() => null)
+  const entries = Array.isArray(body) ? body : [body]
+  if (!entries.length || entries.length > 200) return NextResponse.json({ error: 'Invalid settings' }, {status: 400})
+  const rows = []
+  const updated_at = new Date().toISOString()
+  for (const entry of entries) {
+    const parsed = configSchema.safeParse(entry)
+    if (!parsed.success) return NextResponse.json({ error: parsed.error.issues[0].message }, {status: 400})
+    rows.push({ ...parsed.data, updated_at })
   }
-  const { key, value } = parsed.data
 
-  const { error } = await supabase
-    .from('platform_config')
-    .upsert({ key, value: String(value), updated_at: new Date().toISOString() })
+  const { error } = await supabase.from('platform_config').upsert(rows)
 
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 })

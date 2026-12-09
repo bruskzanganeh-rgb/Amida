@@ -13,6 +13,7 @@ import { useDateLocale } from '@/lib/hooks/use-date-locale'
 import { useFormatLocale } from '@/lib/hooks/use-format-locale'
 import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
 import { getDisplayVenue } from '@/lib/gigs/venue-helpers'
+import { expenseTotals } from '@/lib/currency/expense-totals'
 import { fmtFee } from '@/lib/currency/format'
 import { formatGigDates, type Gig, type SortColumn, type SortConfig } from '@/lib/gigs/gig-helpers'
 import { statusConfig } from '@/lib/gigs/status-config'
@@ -79,13 +80,14 @@ export function GigTable({
   const tStatus = useTranslations('status')
   const dateLocale = useDateLocale()
   const formatLocale = useFormatLocale()
-  const { symbol: baseCurrencySymbol } = useBaseCurrency()
+  const { code: baseCurrency } = useBaseCurrency()
+  const totals = expenseTotals(gigs.map(gig => ({ amount: gig.fee ?? 0, currency: gig.currency, amount_base: gig.fee_base })), baseCurrency)
 
   return (
-    <Card className="lg:flex-1 lg:min-h-0 lg:flex lg:flex-col">
+    <Card className="lg:min-h-0 lg:max-h-full lg:flex lg:flex-col">
       <CardHeader>
         <div className="space-y-2">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <CardTitle className="flex items-center gap-2">
               <Ban className="h-5 w-5" />
               {title} ({gigs.length})
@@ -94,8 +96,7 @@ export function GigTable({
               {showTotal && gigs.length > 0 && (
                 <p className="text-sm text-muted-foreground">
                   {tc('total')}:{' '}
-                  {gigs.reduce((sum, g) => sum + (g.fee_base || g.fee || 0), 0).toLocaleString(formatLocale)}{' '}
-                  {baseCurrencySymbol}
+                  {totals.map(({ amount, currency }) => `${amount.toLocaleString(formatLocale, { maximumFractionDigits: 2 })} ${currency || '—'}`).join(' · ')}
                 </p>
               )}
             </div>
@@ -134,6 +135,7 @@ export function GigTable({
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         <p className="font-medium text-sm">{formatGigDates(gig, dateLocale)}</p>
+                        {gig.project_name && <p className="text-sm break-words">{gig.project_name}</p>}
                         <p className="text-sm text-muted-foreground truncate">
                           {gig.client?.name || t('notSpecified')}
                         </p>

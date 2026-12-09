@@ -1,8 +1,11 @@
+import { inspectDeletionBilling } from '@/lib/account-deletion-billing'
+import { deleteAccountSafely } from '@/lib/account-deletion-server'
 import { createClient as createServerClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { NextResponse } from 'next/server'
 
-export async function DELETE() {
+export async function DELETE(request: Request) {
+  let deletionStarted = false
   try {
     const supabase = await createServerClient()
     const {
@@ -13,95 +16,76 @@ export async function DELETE() {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
+    const expectedUser = request.headers.get('X-Amida-Account')
+    if (expectedUser && expectedUser !== user.id) return NextResponse.json({ error: 'Account changed. Reload before trying again.' }, { status: 409 })
+    const appleBillingAcknowledged = request.headers.get('X-Amida-Apple-Billing') === 'continues-until-cancelled'
     const userId = user.id
     const admin = createAdminClient()
 
-    // Find user's company membership
-    const { data: membership } = await admin
+    // The deletion workflow also protects historical memberships. Check them
+    // before inspecting billing or starting a durable deletion job.
+    const { data: memberships, error: membershipError } = await admin
       .from('company_members')
-      .select('company_id, role')
+      .select('company_id, role, removed_at, full_name')
       .eq('user_id', userId)
-      .limit(1)
-      .single()
+    if (membershipError) throw membershipError
 
-    if (membership) {
-      // Check if sole owner — if so, delete entire company
-      const { count: memberCount } = await admin
-        .from('company_members')
-        .select('*', { count: 'exact', head: true })
-        .eq('company_id', membership.company_id)
-
-      if (membership.role === 'owner' && memberCount === 1) {
-        // Sole owner: delete company-level data first
-        await admin.from('company_invitations').delete().eq('company_id', membership.company_id)
-        // Delete user data, then company
-        await deleteUserData(admin, userId)
-        await admin.from('gig_types').delete().eq('company_id', membership.company_id)
-        await admin.from('positions').delete().eq('company_id', membership.company_id)
-        await admin.from('companies').delete().eq('id', membership.company_id)
-      } else {
-        // Member or multi-owner: just delete this user's data
-        await deleteUserData(admin, userId)
+    if (memberships?.some(row => row.role === 'owner' && row.removed_at !== null)) {
+      return NextResponse.json({ code: 'shared_data_review_required', error: 'Shared company history must be protected before deleting this account.' }, { status: 409 })
+    }
+    if (memberships && memberships.length > 1) {
+      return NextResponse.json({ code: 'shared_data_review_required', error: 'Company ownership must be resolved before deleting this account.' }, { status: 409 })
+    }
+    const membership = memberships?.[0]
+    if (membership?.role === 'member' && !membership.full_name?.trim()) {
+      const { count, error } = await admin.from('expenses').select('id', {count:'exact', head:true})
+        .eq('company_id', membership.company_id).eq('user_id', userId).eq('is_private', true)
+      if (error || count === null) throw error || new Error('Reimbursement history unavailable')
+      if (count > 0) {
+        const input = await request.json().catch(() => null)
+        const name = typeof input?.payerName === 'string' ? input.payerName.trim() : ''
+        if (!name || name.length > 150) {
+          return NextResponse.json({ code: 'reimbursement_name_required' }, { status: 409 })
+        }
+        let update = admin.from('company_members').update({ full_name: name })
+          .eq('company_id', membership.company_id).eq('user_id', userId).eq('role', 'member')
+        update = membership.full_name === null ? update.is('full_name', null) : update.eq('full_name', membership.full_name)
+        const { data: saved, error: saveError } = await update.select('user_id').maybeSingle()
+        if (saveError || saved?.user_id !== userId) throw new Error('Reimbursement name could not be confirmed')
       }
-    } else {
-      // No company membership — just delete user data
-      await deleteUserData(admin, userId)
+    }
+    if (membership?.role === 'owner') {
+      const { count, error } = await admin.from('company_members')
+        .select('*', { count: 'exact', head: true }).eq('company_id', membership.company_id)
+      if (error || count === null) throw error || new Error('Membership count unavailable')
+      if (count > 1) {
+        return NextResponse.json({ code: 'company_ownership_required', error: 'Company ownership must be resolved before deleting this account.' }, { status: 409 })
+      }
     }
 
-    // Delete auth user last
-    await admin.auth.admin.deleteUser(userId)
+    const { data: subscription, error: subscriptionError } = await admin.from('subscriptions')
+      .select('stripe_customer_id, stripe_subscription_id, apple_transaction_id, payment_provider, status').eq('user_id', userId).maybeSingle()
+    if (subscriptionError) throw subscriptionError
+    // Read-only check before freezing: known obligations must not lock users
+    // out of resolving billing. Settlement repeats this under the deletion fence.
+    try {
+      await inspectDeletionBilling(userId, {
+        provider: subscription?.payment_provider || 'none',
+        customerId: subscription?.stripe_customer_id || null,
+        subscriptionId: subscription?.stripe_subscription_id || null,
+        appleTransactionId: subscription?.apple_transaction_id || null,
+        appleBillingAcknowledged,
+      })
+    } catch {
+      return NextResponse.json({ code: 'billing_verification_required', error: 'Billing must be resolved before deleting this account.' }, { status: 409 })
+    }
 
+    deletionStarted = true
+    const result = await deleteAccountSafely(admin, userId, process.env.NEXT_PUBLIC_SUPABASE_URL!, appleBillingAcknowledged)
+    if (result === 'busy') return NextResponse.json({ code: 'deletion_in_progress', error: 'Account deletion is already in progress. Please retry shortly.' }, { status: 409 })
     return NextResponse.json({ ok: true })
   } catch (err) {
     console.error('Account deletion error:', err)
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
+    return NextResponse.json({ error: 'Account deletion could not be completed.', ...(deletionStarted ? { code: 'deletion_incomplete' } : {}) }, { status: 500 })
   }
-}
-
-// Reuses the same deletion logic as admin route
-async function deleteUserData(supabase: ReturnType<typeof createAdminClient>, targetUserId: string) {
-  // 1. gig_dates + attachments (reference gigs)
-  const { data: userGigs } = await supabase.from('gigs').select('id').eq('user_id', targetUserId)
-  const gigIds = (userGigs || []).map((g: { id: string }) => g.id)
-  if (gigIds.length > 0) {
-    await supabase.from('gig_dates').delete().in('gig_id', gigIds)
-    await supabase.from('gig_attachments').delete().in('gig_id', gigIds)
-  }
-
-  // 2. invoice_lines (reference invoices)
-  const { data: userInvoices } = await supabase.from('invoices').select('id').eq('user_id', targetUserId)
-  const invoiceIds = (userInvoices || []).map((i: { id: string }) => i.id)
-  if (invoiceIds.length > 0) {
-    await supabase.from('invoice_lines').delete().in('invoice_id', invoiceIds)
-  }
-
-  // 3. Delete main tables
-  await Promise.all([
-    supabase.from('gigs').delete().eq('user_id', targetUserId),
-    supabase.from('invoices').delete().eq('user_id', targetUserId),
-    supabase.from('expenses').delete().eq('user_id', targetUserId),
-    supabase.from('clients').delete().eq('user_id', targetUserId),
-    supabase.from('gig_types').delete().eq('user_id', targetUserId),
-    supabase.from('positions').delete().eq('user_id', targetUserId),
-    supabase.from('user_instruments').delete().eq('user_id', targetUserId),
-    supabase.from('user_sessions').delete().eq('user_id', targetUserId),
-    supabase.from('activity_events').delete().eq('user_id', targetUserId),
-    supabase.from('usage_tracking').delete().eq('user_id', targetUserId),
-    supabase.from('organization_members').delete().eq('user_id', targetUserId),
-    supabase.from('company_members').delete().eq('user_id', targetUserId),
-    supabase.from('sponsor_impressions').delete().eq('user_id', targetUserId),
-    supabase.from('ai_usage_logs').delete().eq('user_id', targetUserId),
-    supabase.from('exchange_rates').delete().eq('user_id', targetUserId),
-  ])
-
-  // 4. Subscription + company settings
-  await supabase.from('subscriptions').delete().eq('user_id', targetUserId)
-  await supabase.from('company_settings').delete().eq('user_id', targetUserId)
-
-  // 5. Clean up nullable FK references
-  await Promise.all([
-    supabase.from('invitation_codes').update({ created_by: null }).eq('created_by', targetUserId),
-    supabase.from('invitation_codes').update({ used_by: null }).eq('used_by', targetUserId),
-    supabase.from('admin_users').update({ granted_by: null }).eq('granted_by', targetUserId),
-  ])
 }

@@ -2,6 +2,10 @@
 
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts'
 
+export function formatClientChartTick(value: number, locale: string) {
+  return value.toLocaleString(locale, { notation: Math.abs(value) >= 1000 ? 'compact' : 'standard', maximumFractionDigits: 2 })
+}
+
 const CLIENT_COLORS = ['#3b82f6', '#8b5cf6', '#06b6d4', '#10b981', '#f59e0b']
 
 type TopClientsChartProps = {
@@ -24,7 +28,7 @@ export default function TopClientsChart({ data, formatLocale, currencyLabel, rev
           tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
           tickLine={false}
           axisLine={false}
-          tickFormatter={(value) => `${(value / 1000).toFixed(0)}k`}
+          tickFormatter={(value) => formatClientChartTick(Number(value), formatLocale)}
         />
         <YAxis
           type="category"

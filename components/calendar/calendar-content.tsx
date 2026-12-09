@@ -1,7 +1,9 @@
 'use client'
 
 import { useEffect, useState, useRef, useCallback } from 'react'
+import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
+import { confirmedWrite } from '@/lib/confirmed-write'
 import { parseLocalDate } from '@/lib/dates'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -19,6 +21,7 @@ import {
   Trash2,
   Receipt,
 } from 'lucide-react'
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { GigDialog } from '@/components/gigs/gig-dialog'
 import { GigAttachments } from '@/components/gigs/gig-attachments'
 import { UploadReceiptDialog } from '@/components/expenses/upload-receipt-dialog'
@@ -108,9 +111,11 @@ const statusConfigColors: Record<string, string> = {
 type ViewMode = 'month' | 'year'
 
 export default function CalendarPage() {
+  const router = useRouter()
   const t = useTranslations('calendar')
   const tc = useTranslations('common')
   const tGig = useTranslations('gig')
+  const tDiscard = useTranslations('gigTypes')
   const tStatus = useTranslations('status')
   const tToast = useTranslations('toast')
   const dateLocale = useDateLocale()
@@ -124,11 +129,66 @@ export default function CalendarPage() {
   const [loading, setLoading] = useState(true)
   const [currentDate, setCurrentDate] = useState(new Date())
   const [selectedGig, setSelectedGig] = useState<Gig | null>(null)
+  const [dayOverview, setDayOverview] = useState<Date | null>(null)
   const [selectedGigDate, setSelectedGigDate] = useState<string | null>(null)
   const [viewMode, setViewMode] = useState<ViewMode>('month')
   const [editingGig, setEditingGig] = useState<Gig | null>(null)
   const [editingNotes, setEditingNotes] = useState(false)
   const [notesText, setNotesText] = useState('')
+  const [notesSaving, setNotesSaving] = useState(false)
+  const notesSaveLock = useRef(false)
+  const [discardNotesOpen, setDiscardNotesOpen] = useState(false)
+  const pendingNotesAction = useRef<(() => void) | null>(null)
+  const notesDirty = editingNotes && notesText !== (selectedGig?.notes || '')
+  function leaveNotes(action: () => void) {
+    if (notesSaveLock.current) return
+    if (notesDirty) { pendingNotesAction.current = action; setDiscardNotesOpen(true); return }
+    action()
+  }
+  useEffect(() => {
+    if (!notesDirty) return
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [notesDirty])
+  useEffect(() => {
+    if (!notesDirty) return
+    const intercept = (event: MouseEvent) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+      const link = event.target instanceof Element ? event.target.closest('a[href]') : null
+      if (!(link instanceof HTMLAnchorElement) || link.download || (link.target && link.target !== '_self')) return
+      const destination = new URL(link.href, window.location.href)
+      if (destination.origin !== window.location.origin || !['http:', 'https:'].includes(destination.protocol)) return
+      if (destination.pathname === window.location.pathname && destination.search === window.location.search) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (notesSaveLock.current) return
+      pendingNotesAction.current = () => router.push(destination.pathname + destination.search + destination.hash)
+      setDiscardNotesOpen(true)
+    }
+    document.addEventListener('click', intercept, true)
+    return () => document.removeEventListener('click', intercept, true)
+  }, [notesDirty, router])
+  useEffect(() => {
+    if (!notesDirty) return
+    // Navigation API cancels same-document history traversal before React's
+    // router unmounts the editor. Older browsers retain beforeunload/link guards.
+    type HistoryNavigationEvent = Event & { navigationType: string; destination: { key: string } }
+    const navigation = (window as unknown as { navigation?: EventTarget & { traverseTo: (key: string) => unknown } }).navigation
+    if (!navigation) return
+    let allowed = false
+    const intercept = (raw: Event) => {
+      const event = raw as HistoryNavigationEvent
+      if (event.navigationType !== 'traverse' || !event.cancelable) return
+      if (allowed) { allowed = false; return }
+      event.preventDefault()
+      if (notesSaveLock.current) return
+      pendingNotesAction.current = () => { allowed = true; navigation.traverseTo(event.destination.key) }
+      setDiscardNotesOpen(true)
+    }
+    navigation.addEventListener('navigate', intercept)
+    return () => navigation.removeEventListener('navigate', intercept)
+  }, [notesDirty])
   const [showReceiptDialog, setShowReceiptDialog] = useState(false)
   const [gigExpenses, setGigExpenses] = useState<GigExpense[]>([])
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
@@ -144,7 +204,7 @@ export default function CalendarPage() {
 
   // When the global "Mine" toggle goes on, the per-page member filter is
   // both hidden in UI (line ~395: gated on !shouldFilter) and redundant
-  // (server query already restricts to current user). Reset it so an old
+  // (the date/month selectors restrict to the current user). Reset it so an old
   // value can't silently filter when Mine flips off again.
   useEffect(() => {
     if (gigFilter.shouldFilter && memberFilter !== 'all') setMemberFilter('all')
@@ -208,7 +268,8 @@ export default function CalendarPage() {
     })
   }, [supabase])
 
-  function getMemberLabel(userId: string): string {
+  function getMemberLabel(userId: string | null): string {
+    if (!userId) return tTeam('formerMember')
     if (userId === currentUserId) return tTeam('me')
     const member = allMembers.find((m) => m.user_id === userId)
     if (member?.full_name) return member.full_name.split(' ')[0]
@@ -229,16 +290,18 @@ export default function CalendarPage() {
   }, [selectedGig, loadGigExpenses, updatePanelScroll])
 
   async function saveNotes(id: string, notes: string) {
-    const { error } = await supabase
-      .from('gigs')
-      .update({ notes: notes || null })
-      .eq('id', id)
+    if (notesSaveLock.current) return
+    notesSaveLock.current = true
+    setNotesSaving(true)
+    const saved = await confirmedWrite(() => supabase.from('gigs')
+      .update({ notes: notes || null }).eq('id', id).select('id').single(), 'id', id)
 
-    if (error) {
-      console.error('Error saving notes:', error)
+    notesSaveLock.current = false
+    setNotesSaving(false)
+    if (!saved) {
       toast.error(tToast('notesError'))
     } else {
-      setGigs(gigs.map((g) => (g.id === id ? { ...g, notes: notes || null } : g)))
+      setGigs(current => current.map((g) => (g.id === id ? { ...g, notes: notes || null } : g)))
       if (selectedGig?.id === id) {
         setSelectedGig({ ...selectedGig, notes: notes || null })
       }
@@ -279,6 +342,7 @@ export default function CalendarPage() {
     const dateStr = formatDateLocal(date)
 
     return gigs.filter((gig) => {
+      if (gigFilter.shouldFilter && gig.user_id !== gigFilter.currentUserId) return false
       if (memberFilter !== 'all' && gig.user_id !== memberFilter) return false
       // If gig has specific dates in gig_dates, use those
       if (gig.gig_dates && gig.gig_dates.length > 0) {
@@ -313,6 +377,7 @@ export default function CalendarPage() {
   // Get gigs for a specific month (for year view)
   function getGigsForMonth(year: number, month: number): Gig[] {
     return gigs.filter((gig) => {
+      if (gigFilter.shouldFilter && gig.user_id !== gigFilter.currentUserId) return false
       if (memberFilter !== 'all' && gig.user_id !== memberFilter) return false
       if (gig.gig_dates && gig.gig_dates.length > 0) {
         return gig.gig_dates.some((gd) => {
@@ -374,7 +439,7 @@ export default function CalendarPage() {
           )}
         >
           <Card className="lg:flex-1 lg:min-h-0 lg:flex lg:flex-col">
-            <CardHeader className="py-3">
+            <CardHeader className="py-3 amida-calendar-controls">
               <div className="flex flex-wrap items-center justify-between gap-y-2">
                 <div className="flex items-center gap-4 min-w-0">
                   <CardTitle className="flex items-center gap-2 text-lg shrink-0">
@@ -561,10 +626,14 @@ export default function CalendarPage() {
                           if (dayGigs.length === 0) {
                             setPreselectedDate(date)
                             setShowCreateDialog(true)
+                          } else {
+                            setDayOverview(date)
                           }
                         }}
                       >
-                        <div className={cn('text-xs font-medium mb-0.5', today && 'text-blue-600')}>{day}</div>
+                        <button type="button" className={cn('text-xs font-medium mb-0.5 min-h-6 min-w-6 text-left', today && 'text-blue-600')}
+                          aria-label={`${format(date, 'PPP', { locale: dateLocale })} · ${dayGigs.length}`}
+                        >{day}</button>
                         <div className="space-y-0.5">
                           {dayGigs.slice(0, 3).map((gig) => {
                             const dateStr = formatDateLocal(date)
@@ -580,11 +649,14 @@ export default function CalendarPage() {
                                   'text-[11px] px-1 py-0.5 rounded truncate cursor-pointer text-white',
                                   statusColors[gig.status],
                                 )}
-                                onClick={() => {
+                                onClick={(event) => {
+                                  event.stopPropagation()
                                   const sameSelection = selectedGig?.id === gig.id && selectedGigDate === dateStr
+                                  leaveNotes(() => {
                                   setSelectedGig(sameSelection ? null : gig)
                                   setSelectedGigDate(sameSelection ? null : dateStr)
                                   setEditingNotes(false)
+                                  })
                                 }}
                                 title={`${gig.client ? gig.client.name : tGig('clientNotSpecified')} - ${gig.project_name || (gig.gig_type ? gig.gig_type.name : '')}`}
                               >
@@ -594,9 +666,9 @@ export default function CalendarPage() {
                             )
                           })}
                           {dayGigs.length > 3 && (
-                            <div className="text-[10px] text-muted-foreground">
+                            <button type="button" className="text-[10px] text-muted-foreground min-h-6 text-left">
                               +{dayGigs.length - 3} {tc('more')}
-                            </div>
+                            </button>
                           )}
                         </div>
                       </div>
@@ -606,6 +678,36 @@ export default function CalendarPage() {
               )}
             </CardContent>
           </Card>
+
+          <Dialog open={dayOverview !== null} onOpenChange={(open) => { if (!open) setDayOverview(null) }}>
+            <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-lg" aria-describedby={undefined}>
+              <DialogHeader>
+                <DialogTitle>{dayOverview ? format(dayOverview, 'PPP', { locale: dateLocale }) : ''}</DialogTitle>
+              </DialogHeader>
+              <div className="divide-y">
+                {dayOverview && getGigsForDate(dayOverview).map((gig) => {
+                  const dateStr = formatDateLocal(dayOverview)
+                  const dayData = gig.gig_dates?.find((day) => day.date === dateStr)
+                  return <button key={gig.id} type="button" className="flex w-full items-start gap-3 py-3 text-left hover:bg-muted/50 rounded-sm"
+                    onClick={() => {
+                      leaveNotes(() => {
+                      setSelectedGig(gig)
+                      setSelectedGigDate(dateStr)
+                      setEditingNotes(false)
+                      setDayOverview(null)
+                      })
+                    }}>
+                    <span className={cn('mt-1.5 h-2 w-2 shrink-0 rounded-full', statusColors[gig.status])} />
+                    <span className="min-w-0">
+                      <span className="block font-medium break-words">{gig.project_name || gig.client?.name || tGig('clientNotSpecified')}</span>
+                      {dayData?.sessions?.map((session, index) => <span key={index} className="block text-sm text-muted-foreground break-words">{session.start}{session.end ? `–${session.end}` : ''}{session.label ? ` · ${session.label}` : ''}</span>)}
+                      {getVenueForDate(gig, dateStr) && <span className="block text-sm text-muted-foreground break-words">{getVenueForDate(gig, dateStr)}</span>}
+                    </span>
+                  </button>
+                })}
+              </div>
+            </DialogContent>
+          </Dialog>
 
           {/* Create gig dialog (from empty day click) */}
           <GigDialog
@@ -676,7 +778,8 @@ export default function CalendarPage() {
                           variant="ghost"
                           size="icon"
                           className="h-7 w-7 rounded-full"
-                          onClick={() => setEditingGig(selectedGig)}
+                          aria-label={tc('edit')}
+                          onClick={() => leaveNotes(() => { setEditingNotes(false); setEditingGig(selectedGig) })}
                           title={tc('edit')}
                         >
                           <Edit className="h-3.5 w-3.5" />
@@ -694,7 +797,7 @@ export default function CalendarPage() {
                           variant="ghost"
                           size="icon"
                           className="h-7 w-7 rounded-full text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
-                          onClick={() => confirmDeleteGig(selectedGig.id)}
+                          onClick={() => leaveNotes(() => confirmDeleteGig(selectedGig.id))}
                           title={tc('delete')}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -703,7 +806,8 @@ export default function CalendarPage() {
                           variant="ghost"
                           size="icon"
                           className="h-7 w-7 rounded-full"
-                          onClick={() => setSelectedGig(null)}
+                          aria-label={tc('close')}
+                          onClick={() => leaveNotes(() => { setSelectedGig(null); setEditingNotes(false) })}
                         >
                           <X className="h-3.5 w-3.5 text-muted-foreground" />
                         </Button>
@@ -850,6 +954,7 @@ export default function CalendarPage() {
                               variant="ghost"
                               size="sm"
                               className="h-5 w-5 p-0"
+                              aria-label={`${tc('edit')} ${tGig('notes')}`}
                               onClick={() => {
                                 setNotesText(selectedGig.notes || '')
                                 setEditingNotes(true)
@@ -862,6 +967,7 @@ export default function CalendarPage() {
                         {editingNotes ? (
                           <div className="space-y-2">
                             <Textarea
+                              disabled={notesSaving}
                               value={notesText}
                               onChange={(e) => setNotesText(e.target.value)}
                               className="text-xs min-h-[80px] resize-none"
@@ -873,13 +979,14 @@ export default function CalendarPage() {
                                 variant="ghost"
                                 size="sm"
                                 className="h-7 text-xs"
-                                onClick={() => setEditingNotes(false)}
+                                onClick={() => leaveNotes(() => setEditingNotes(false))}
                               >
                                 {tc('cancel')}
                               </Button>
                               <Button
                                 size="sm"
                                 className="h-7 text-xs"
+                                disabled={notesSaving}
                                 onClick={() => saveNotes(selectedGig.id, notesText)}
                               >
                                 {tc('save')}
@@ -958,7 +1065,7 @@ export default function CalendarPage() {
             className={`fixed inset-0 z-40 transition-all duration-300 ${
               selectedGig ? 'bg-black/50 backdrop-blur-sm opacity-100' : 'opacity-0 pointer-events-none'
             }`}
-            onClick={() => setSelectedGig(null)}
+            onClick={() => leaveNotes(() => { setSelectedGig(null); setEditingNotes(false) })}
           />
           {/* Bottom Sheet */}
           <div
@@ -1003,8 +1110,9 @@ export default function CalendarPage() {
                     <Button
                       variant="ghost"
                       size="icon"
+                      aria-label={tc('close')}
                       className="rounded-full hover:bg-gray-100 dark:hover:bg-muted -mt-1"
-                      onClick={() => setSelectedGig(null)}
+                      onClick={() => leaveNotes(() => { setSelectedGig(null); setEditingNotes(false) })}
                     >
                       <ChevronDown className="h-5 w-5 text-muted-foreground" />
                     </Button>
@@ -1125,6 +1233,7 @@ export default function CalendarPage() {
                               variant="ghost"
                               size="sm"
                               className="h-5 w-5 p-0"
+                              aria-label={`${tc('edit')} ${tGig('notes')}`}
                               onClick={() => {
                                 setNotesText(selectedGig.notes || '')
                                 setEditingNotes(true)
@@ -1137,6 +1246,7 @@ export default function CalendarPage() {
                         {editingNotes ? (
                           <div className="space-y-2">
                             <Textarea
+                              disabled={notesSaving}
                               value={notesText}
                               onChange={(e) => setNotesText(e.target.value)}
                               className="text-xs min-h-[80px] resize-none"
@@ -1148,13 +1258,14 @@ export default function CalendarPage() {
                                 variant="ghost"
                                 size="sm"
                                 className="h-7 text-xs"
-                                onClick={() => setEditingNotes(false)}
+                                onClick={() => leaveNotes(() => setEditingNotes(false))}
                               >
                                 {tc('cancel')}
                               </Button>
                               <Button
                                 size="sm"
                                 className="h-7 text-xs"
+                                disabled={notesSaving}
                                 onClick={() => saveNotes(selectedGig.id, notesText)}
                               >
                                 {tc('save')}
@@ -1205,7 +1316,7 @@ export default function CalendarPage() {
                   <div className="py-3 pb-5 border-t border-border flex items-center gap-2 shrink-0">
                     <Button
                       className="bg-gray-900 hover:bg-gray-800 text-white rounded-lg px-4 h-9 text-sm shadow-lg shadow-gray-900/10"
-                      onClick={() => setEditingGig(selectedGig)}
+                      onClick={() => leaveNotes(() => { setEditingNotes(false); setEditingGig(selectedGig) })}
                     >
                       <Edit className="h-3.5 w-3.5 mr-1.5" />
                       {tc('edit')}
@@ -1222,7 +1333,7 @@ export default function CalendarPage() {
                     <Button
                       variant="ghost"
                       className="text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg px-3 h-9 text-sm"
-                      onClick={() => confirmDeleteGig(selectedGig.id)}
+                      onClick={() => leaveNotes(() => confirmDeleteGig(selectedGig.id))}
                     >
                       <Trash2 className="h-3.5 w-3.5 mr-1.5" />
                       {tc('delete')}
@@ -1234,6 +1345,22 @@ export default function CalendarPage() {
           </div>
         </div>
 
+        <ConfirmDialog
+          open={discardNotesOpen}
+          onOpenChange={open => { setDiscardNotesOpen(open); if (!open) pendingNotesAction.current = null }}
+          title={tDiscard('discardTitle')}
+          description={tDiscard('discardDescription')}
+          confirmLabel={tDiscard('discardChanges')}
+          cancelLabel={tDiscard('keepEditing')}
+          variant="destructive"
+          onConfirm={() => {
+            const action = pendingNotesAction.current
+            pendingNotesAction.current = null
+            setDiscardNotesOpen(false)
+            setEditingNotes(false)
+            action?.()
+          }}
+        />
         <ConfirmDialog
           open={deleteConfirmOpen}
           onOpenChange={(open) => {

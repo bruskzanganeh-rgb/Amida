@@ -86,55 +86,19 @@ export async function POST(request: NextRequest) {
     const supabase = createAdminClient()
     const { dates, ...gigData } = parsed.data
 
-    // Look up company_id (admin client has no auth.uid(), so DB default won't work)
-    const { data: membership } = await supabase
-      .from('company_members')
-      .select('company_id')
-      .eq('user_id', auth.userId)
-      .single()
-
-    if (!membership) return apiError('User has no company', 400)
-
-    const { data: gig, error: gigError } = await supabase
-      .from('gigs')
-      .insert({
-        ...gigData,
-        status: gigData.status as GigStatus,
-        user_id: auth.userId,
-        company_id: membership.company_id,
-        date: dates[0],
-        start_date: dates[0],
-        end_date: dates[dates.length - 1],
-        total_days: dates.length,
-      } as Database['public']['Tables']['gigs']['Insert'])
-      .select()
-      .single()
-
-    if (gigError) throw gigError
-
-    // Create gig_dates
-    const gigDates = dates.map((date) => ({
-      gig_id: gig.id,
-      date,
-      user_id: auth.userId,
-    }))
-
-    await supabase.from('gig_dates').insert(gigDates)
-
-    // Fetch full gig with relations
-    const { data: fullGig } = await supabase
-      .from('gigs')
-      .select(
-        `
-        *,
-        client:clients(id, name),
-        gig_type:gig_types(id, name),
-        position:positions(id, name),
-        gig_dates(date)
-      `,
-      )
-      .eq('id', gig.id)
-      .single()
+    const { data: fullGig, error } = await supabase.rpc('create_api_gig_with_dates', {
+      p_user_id: auth.userId,
+      p_gig: gigData,
+      p_dates: dates,
+    })
+    if (error) {
+      if (error.code === '42501') return apiError('Active membership and same-company references required', 403)
+      if (['22007', '22008', '22023', '22P02', '23505'].includes(error.code)) return apiError('Invalid gig fields or dates', 400)
+      throw error
+    }
+    if (!fullGig || typeof fullGig !== 'object' || Array.isArray(fullGig) || typeof fullGig.id !== 'string' || !fullGig.id) {
+      throw new Error('Gig creation was not confirmed')
+    }
 
     return apiSuccess(fullGig, 201)
   } catch (error) {

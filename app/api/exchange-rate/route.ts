@@ -1,3 +1,5 @@
+import { createAdminClient } from '@/lib/supabase/admin'
+import { fetchProviderRate, rateLookupDate } from '@/lib/currency/provider'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { rateLimit, rateLimitResponse } from '@/lib/rate-limit'
@@ -35,7 +37,7 @@ export async function GET(request: NextRequest) {
   if (!SUPPORTED.has(from) || !SUPPORTED.has(to)) {
     return NextResponse.json({ error: 'Unsupported currency' }, { status: 400 })
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date) {
     return NextResponse.json({ error: 'Invalid date format (expected yyyy-MM-dd)' }, { status: 400 })
   }
 
@@ -44,42 +46,19 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    // Clamp future dates to today (Frankfurter only has historical rates).
-    const today = new Date().toISOString().split('T')[0]
-    let queryDate = date > today ? today : date
-
-    // Frankfurter returns the latest published rate for non-business days,
-    // BUT can still 404 on edge cases (very recent dates not yet published,
-    // some holidays). Retry walking backward up to 7 days to survive those.
-    let rate: number | null = null
-    let lastError = ''
-    for (let i = 0; i < 7 && rate === null; i++) {
-      const url = `https://api.frankfurter.dev/v1/${queryDate}?from=${from}&to=${to}`
-      const response = await fetch(url, {
-        next: { revalidate: 60 * 60 * 24 }, // 24h edge cache
-      })
-      if (response.ok) {
-        const data = await response.json()
-        if (typeof data.rates?.[to] === 'number') {
-          rate = data.rates[to]
-          break
-        }
-        lastError = 'Rate not found in response'
-      } else {
-        lastError = `Frankfurter API ${response.status}: ${response.statusText}`
-      }
-      // Step back one day and try again
-      const d = new Date(queryDate)
-      d.setUTCDate(d.getUTCDate() - 1)
-      queryDate = d.toISOString().split('T')[0]
-    }
-
-    if (rate === null) {
-      return NextResponse.json({ error: lastError || 'Could not find rate' }, { status: 502 })
-    }
+    const lookupDate = rateLookupDate(date)
+    const rate = await fetchProviderRate(from, to, lookupDate)
+    // Best-effort cache only: a storage failure must not discard a valid provider rate.
+    try {
+      const { error } = await createAdminClient().from('exchange_rates').upsert({
+        base_currency: from, target_currency: to, date: lookupDate, rate,
+        source: 'frankfurter_verified_v1', user_id: null, created_at: new Date().toISOString(),
+      }, { onConflict: 'base_currency,target_currency,date' })
+      if (error) console.error('Exchange cache write failed', error.code)
+    } catch { console.error('Exchange cache unavailable') }
     return NextResponse.json({ rate })
   } catch (error) {
     console.error('Exchange rate fetch error:', error)
-    return NextResponse.json({ error: 'Could not fetch exchange rate' }, { status: 500 })
+    return NextResponse.json({ error: 'Could not fetch exchange rate' }, { status: 502 })
   }
 }

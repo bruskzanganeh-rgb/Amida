@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useSyncExternalStore } from 'react'
+import { readJsonSafe } from '@/lib/http'
 import { createClient } from '@/lib/supabase/client'
 
 interface SponsorData {
@@ -16,6 +17,7 @@ let _sponsor: SponsorData | null = null
 let _plan: string = 'free'
 let _loaded = false
 let _loading = false
+let _generation = 0
 const _listeners = new Set<() => void>()
 
 function notify() {
@@ -46,6 +48,7 @@ function getSnapshot(): Snapshot {
 function ensureLoaded() {
   if (_loading || _loaded) return
   _loading = true
+  const generation = _generation
 
   const supabase = createClient()
 
@@ -53,6 +56,7 @@ function ensureLoaded() {
     const {
       data: { session },
     } = await supabase.auth.getSession()
+    if (generation !== _generation) return
     if (!session?.user) {
       _loaded = true
       _loading = false
@@ -61,12 +65,14 @@ function ensureLoaded() {
     }
 
     // Fetch plan + membership in parallel
-    const [{ data: sub }, { data: membership }] = await Promise.all([
-      supabase.from('subscriptions').select('plan').limit(1).single(),
-      supabase.from('company_members').select('company_id').limit(1).single(),
+    const [response, { data: membership, error: membershipError }] = await Promise.all([
+      fetch('/api/subscription'),
+      supabase.from('company_members').select('company_id').eq('user_id', session.user.id).is('removed_at', null).maybeSingle(),
     ])
-
-    _plan = sub?.plan || 'free'
+    const data = await readJsonSafe<{plan: string}>(response)
+    if (generation !== _generation) return
+    if (!response.ok || !data || membershipError) throw new Error('Sponsor context unavailable')
+    _plan = data.plan
 
     // Pro/Business users don't need sponsor data
     if (_plan === 'pro' || _plan === 'team') {
@@ -90,9 +96,10 @@ function ensureLoaded() {
     }
 
     // Get user's instrument categories
-    const { data: userCats } = await supabase.from('user_categories').select('category_id')
+    const { data: userCats } = await supabase.from('user_categories').select('category_id').eq('user_id', session.user.id)
     const categoryIds = (userCats || []).map((uc) => uc.category_id).filter(Boolean)
 
+    if (generation !== _generation) return
     if (categoryIds.length === 0) {
       _loaded = true
       _loading = false
@@ -107,6 +114,7 @@ function ensureLoaded() {
       .eq('active', true)
       .order('priority', { ascending: false })
 
+    if (generation !== _generation) return
     if (sponsors && sponsors.length > 0) {
       const lowerCity = userCity.toLowerCase()
       const cityMatch = userCity
@@ -130,20 +138,32 @@ function ensureLoaded() {
     _loaded = true
     _loading = false
     notify()
-  })()
+  })().catch(() => {
+    if (generation !== _generation) return
+    _sponsor = null; _loaded = false; _loading = false; notify()
+  })
 }
 
 export function useSponsor() {
   const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
   useEffect(() => {
+    const reset = () => {
+      _generation++; _sponsor = null; _plan = 'free'; _loaded = false; _loading = false
+      notify(); ensureLoaded()
+    }
+    const { data: { subscription } } = createClient().auth.onAuthStateChange((event) => {
+      if (event === 'SIGNED_IN' || event === 'SIGNED_OUT' || event === 'INITIAL_SESSION') reset()
+    })
     ensureLoaded()
+    window.addEventListener('focus', reset)
+    return () => { subscription.unsubscribe(); window.removeEventListener('focus', reset) }
   }, [])
 
   const isFree = state.plan === 'free'
 
   return {
-    sponsor: isFree ? state.sponsor : null,
+    sponsor: state.loaded && isFree ? state.sponsor : null,
     plan: state.plan,
     isFree,
     loaded: state.loaded,

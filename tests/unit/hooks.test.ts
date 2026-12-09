@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, act, waitFor } from '@testing-library/react'
 
 // ============================================================
@@ -10,6 +10,7 @@ const { mockUseLocale, mockSupabaseClient, mockUseCompany, mockUseSubscription }
 
   const mockSupabaseClient = {
     auth: {
+      onAuthStateChange: vi.fn(() => ({ data: { subscription: { unsubscribe: vi.fn() } } })),
       getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'user-1' } } }),
       getSession: vi.fn().mockResolvedValue({ data: { session: { user: { id: 'user-1' } } } }),
     },
@@ -76,6 +77,7 @@ const { mockUseLocale, mockSupabaseClient, mockUseCompany, mockUseSubscription }
 
 vi.mock('next-intl', () => ({
   useLocale: () => mockUseLocale(),
+  useTranslations: () => (key: string) => key,
 }))
 
 vi.mock('@/lib/supabase/client', () => ({
@@ -633,7 +635,17 @@ describe('useSubscription (via mock)', () => {
 import { useSponsor } from '@/lib/hooks/use-sponsor'
 
 describe('useSponsor', () => {
-  beforeEach(() => vi.clearAllMocks())
+  const originalFrom = mockSupabaseClient.from
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"plan":"free"}')))
+    const query = { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
+      is: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+      then: (resolve: (value: unknown) => unknown) => Promise.resolve({ data: [], error: null }).then(resolve),
+    }
+    mockSupabaseClient.from = vi.fn().mockReturnValue(query)
+  })
+  afterEach(() => { mockSupabaseClient.from = originalFrom; vi.unstubAllGlobals() })
 
   it('returns expected shape', () => {
     const { result } = renderHook(() => useSponsor())
@@ -643,9 +655,9 @@ describe('useSponsor', () => {
     expect(result.current).toHaveProperty('loaded')
   })
 
-  it('isFree is true when plan is free', () => {
+  it('isFree is true after loading a Free account', async () => {
     const { result } = renderHook(() => useSponsor())
-    // Default singleton state has plan = 'free'
+    await waitFor(() => expect(result.current.loaded).toBe(true))
     expect(result.current.isFree).toBe(true)
   })
 })

@@ -1,6 +1,7 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
+import { useTranslations } from 'next-intl'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -21,15 +22,28 @@ type ClientError = {
   created_at: string
 }
 
+function displayPath(value: string) {
+  try {
+    return new URL(value, 'https://example.invalid').pathname
+  } catch {
+    return value
+  }
+}
+
 export function ClientErrorsTab() {
   const [errors, setErrors] = useState<ClientError[]>([])
   const [loading, setLoading] = useState(true)
   const [range, setRange] = useState('24h')
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  const t = useTranslations('admin')
+  const request = useRef(0)
+  const [problem, setProblem] = useState<'load' | 'clear' | null>(null)
   const dateLocale = useDateLocale()
 
   async function loadErrors() {
+    const current = ++request.current
     setLoading(true)
+    setProblem(null)
     const supabase = createClient()
     const now = new Date()
     const since = new Date(now)
@@ -38,22 +52,25 @@ export function ClientErrorsTab() {
     else since.setDate(since.getDate() - 30)
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data } = await (supabase.from as any)('client_errors')
+    const { data, error } = await (supabase.from as any)('client_errors')
       .select('*')
       .gte('created_at', since.toISOString())
       .order('created_at', { ascending: false })
       .limit(200)
 
-    setErrors((data || []) as ClientError[])
+    if (current !== request.current) return
+    if (error) setProblem('load')
+    else setErrors((data || []) as ClientError[])
     setLoading(false)
   }
 
   async function clearErrors() {
-    if (!confirm('Delete all client errors?')) return
+    if (!confirm(t('clearLogConfirm'))) return
     const supabase = createClient()
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await (supabase.from as any)('client_errors').delete().lt('created_at', new Date().toISOString())
-    loadErrors()
+    const { error } = await (supabase.from as any)('client_errors').delete().lt('created_at', new Date().toISOString())
+    if (error) setProblem('clear')
+    else await loadErrors()
   }
 
   useEffect(() => {
@@ -73,10 +90,10 @@ export function ClientErrorsTab() {
   return (
     <Card>
       <CardHeader>
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap gap-2 items-center justify-between">
           <CardTitle className="flex items-center gap-2">
             <AlertTriangle className="h-5 w-5" />
-            Client Errors ({errors.length})
+            {t('errorLog')}{!loading && !problem && ' (' + errors.length + ')'}
           </CardTitle>
           <div className="flex items-center gap-2">
             <Select value={range} onValueChange={setRange}>
@@ -84,16 +101,16 @@ export function ClientErrorsTab() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="24h">Last 24h</SelectItem>
-                <SelectItem value="7d">Last 7 days</SelectItem>
-                <SelectItem value="30d">Last 30 days</SelectItem>
+                <SelectItem value="24h">{t('lastDay')}</SelectItem>
+                <SelectItem value="7d">{t('lastWeek')}</SelectItem>
+                <SelectItem value="30d">{t('lastMonthLog')}</SelectItem>
               </SelectContent>
             </Select>
-            <Button variant="outline" size="sm" onClick={loadErrors} disabled={loading}>
+            <Button variant="outline" size="sm" aria-label={t('reloadLog')} onClick={loadErrors} disabled={loading}>
               <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
             </Button>
             {errors.length > 0 && (
-              <Button variant="outline" size="sm" onClick={clearErrors}>
+              <Button variant="outline" size="sm" aria-label={t('clearLog')} onClick={clearErrors}>
                 <Trash2 className="h-4 w-4" />
               </Button>
             )}
@@ -101,10 +118,12 @@ export function ClientErrorsTab() {
         </div>
       </CardHeader>
       <CardContent>
-        {loading ? (
-          <p className="text-sm text-muted-foreground text-center py-8">Loading...</p>
+        {problem ? (
+          <p role="alert">{t(problem === 'load' ? 'logLoadFailed' : 'logClearFailed')}</p>
+        ) : loading ? (
+          <p className="text-sm text-muted-foreground text-center py-8">{t('logLoading')}</p>
         ) : errors.length === 0 ? (
-          <p className="text-sm text-muted-foreground text-center py-8">No errors in this period</p>
+          <p className="text-sm text-muted-foreground text-center py-8">{t('emptyLogPeriod')}</p>
         ) : (
           <div className="space-y-2">
             {errors.map((err) => (
@@ -125,7 +144,7 @@ export function ClientErrorsTab() {
                       </Badge>
                       {err.url && (
                         <span className="text-xs text-muted-foreground truncate max-w-[200px]">
-                          {new URL(err.url).pathname}
+                          {displayPath(err.url)}
                         </span>
                       )}
                     </div>

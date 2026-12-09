@@ -4,7 +4,7 @@ import { useState, useEffect } from 'react'
 import { useTranslations } from 'next-intl'
 import { createClient } from '@/lib/supabase/client'
 import { readJsonSafe } from '@/lib/http'
-import { parseLocalDate } from '@/lib/dates'
+import { expenseMonthSummaries } from '@/lib/expenses/month-summary'
 import {
   Dialog,
   DialogContent,
@@ -26,19 +26,15 @@ type ExportDialogProps = {
   onOpenChange: (open: boolean) => void
 }
 
-type MonthSummary = {
-  year: number
-  month: number
-  count: number
-  withReceipts: number
-  total: number
-}
+type MonthSummary = ReturnType<typeof expenseMonthSummaries>[number]
 
 export function ExportDialog({ open, onOpenChange }: ExportDialogProps) {
   const t = useTranslations('expense')
   const tc = useTranslations('common')
   const formatLocale = useFormatLocale()
-  const { symbol: baseCurrencySymbol } = useBaseCurrency()
+  const { code: baseCurrency } = useBaseCurrency()
+  const [readError, setReadError] = useState(false)
+  const [retry, setRetry] = useState(0)
   const [loading, setLoading] = useState(false)
   const [exporting, setExporting] = useState<string | null>(null)
   const [availableMonths, setAvailableMonths] = useState<MonthSummary[]>([])
@@ -46,64 +42,35 @@ export function ExportDialog({ open, onOpenChange }: ExportDialogProps) {
   const [selectedMonth, setSelectedMonth] = useState<string>('')
   const supabase = createClient()
 
-  // Ladda tillgängliga månader med utgifter
   useEffect(() => {
-    if (open) {
-      loadAvailableMonths()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadAvailableMonths is stable; only re-run when dialog opens
-  }, [open])
-
-  async function loadAvailableMonths() {
+    if (!open) return
+    let cancelled = false
     setLoading(true)
-    const { data: expenses } = await supabase
-      .from('expenses')
-      .select('date, amount, amount_base, attachment_url')
-      .order('date', { ascending: false })
-
-    if (expenses) {
-      // Gruppera per år/månad
-      const monthMap = new Map<string, MonthSummary>()
-
-      for (const expense of expenses) {
-        const date = parseLocalDate(expense.date)
-        const year = date.getFullYear()
-        const month = date.getMonth() + 1
-        const key = `${year}-${month}`
-
-        if (!monthMap.has(key)) {
-          monthMap.set(key, {
-            year,
-            month,
-            count: 0,
-            withReceipts: 0,
-            total: 0,
-          })
+    setReadError(false)
+    setAvailableMonths([])
+    setSelectedYear('')
+    setSelectedMonth('')
+    async function load() {
+      try {
+        const { data, error } = await supabase.from('expenses')
+          .select('date, amount, currency, amount_base, attachment_url').order('date', { ascending: false })
+        if (error) throw error
+        if (cancelled) return
+        const months = expenseMonthSummaries(data || [], baseCurrency)
+        setAvailableMonths(months)
+        if (months.length) {
+          setSelectedYear(String(months[0].year))
+          setSelectedMonth(String(months[0].month))
         }
-
-        const summary = monthMap.get(key)!
-        summary.count++
-        summary.total += expense.amount_base || expense.amount
-        if (expense.attachment_url) {
-          summary.withReceipts++
-        }
-      }
-
-      const months = Array.from(monthMap.values()).sort((a, b) => {
-        if (a.year !== b.year) return b.year - a.year
-        return b.month - a.month
-      })
-
-      setAvailableMonths(months)
-
-      // Förval senaste månaden med utgifter
-      if (months.length > 0) {
-        setSelectedYear(months[0].year.toString())
-        setSelectedMonth(months[0].month.toString())
+      } catch {
+        if (!cancelled) setReadError(true)
+      } finally {
+        if (!cancelled) setLoading(false)
       }
     }
-    setLoading(false)
-  }
+    void load()
+    return () => { cancelled = true }
+  }, [open, baseCurrency, retry, supabase])
 
   // Hämta vald månads summering
   const selectedSummary = availableMonths.find(
@@ -200,6 +167,11 @@ export function ExportDialog({ open, onOpenChange }: ExportDialogProps) {
           <div className="flex items-center justify-center py-8">
             <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
           </div>
+        ) : readError ? (
+          <div role="alert" className="space-y-3 py-6">
+            <p>{t('exportSummaryLoadError')}</p>
+            <Button variant="outline" onClick={() => setRetry(value => value + 1)}>{t('retryExportSummary')}</Button>
+          </div>
         ) : availableMonths.length === 0 ? (
           <div className="text-center py-8 text-muted-foreground">
             <Receipt className="h-12 w-12 mx-auto mb-4 opacity-50" />
@@ -270,7 +242,7 @@ export function ExportDialog({ open, onOpenChange }: ExportDialogProps) {
                   <div className="col-span-2">
                     <span className="text-muted-foreground">{t('totalSum')}:</span>
                     <span className="ml-2 font-medium">
-                      {Math.round(selectedSummary.total).toLocaleString(formatLocale)} {baseCurrencySymbol}
+                      {selectedSummary.totals.map(({amount, currency}) => `${amount.toLocaleString(formatLocale, {maximumFractionDigits: 2})} ${currency || '—'}`).join(' · ')}
                     </span>
                   </div>
                 </div>

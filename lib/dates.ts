@@ -56,3 +56,11 @@ export function todayInTimeZone(timeZone: string, now: Date = new Date()): strin
 export function yearFromDateString(value: string): number {
   return Number(value.slice(0, 4))
 }
+
+/** Calendar-day distance from the viewer's local today, independent of clock time or DST. */
+export function daysUntilDate(value: string, now: Date = new Date()): number {
+  const target = parseLocalDate(value)
+  const targetDay = Date.UTC(target.getFullYear(), target.getMonth(), target.getDate())
+  const currentDay = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())
+  return (targetDay - currentDay) / 86_400_000
+}

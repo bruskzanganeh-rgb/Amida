@@ -1,0 +1,32 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {createServerClient} from '@supabase/ssr';
+const config=JSON.parse(fs.readFileSync('.release-test/supabase/.env.local.status.json'));
+const a=JSON.parse(fs.readFileSync('.release-test/supabase/.env.local.accounts.json'));
+assert.equal(config.API_URL,'http://127.0.0.1:58321');
+const sql=q=>execFileSync('/opt/homebrew/opt/libpq/bin/psql',['postgresql://postgres:postgres@127.0.0.1:58322/postgres','-AtX','-v','ON_ERROR_STOP=1','-c',q],{encoding:'utf8'}).trim();
+const company=role=>sql(`SELECT company_id FROM company_members WHERE user_id='${a[role].id}'`);
+const cid=company('owner'), other=company('free');
+const prefix='33333333-0000-0000-0000-'; const id=n=>prefix+String(n).padStart(12,'0');
+const oldVisibility=sql(`SELECT gig_visibility FROM companies WHERE id='${cid}'`);
+assert(['personal','shared'].includes(oldVisibility));
+const cleanup=()=>sql(`BEGIN; DELETE FROM invoices WHERE id='${id(4)}'; DELETE FROM expenses WHERE id='${id(5)}'; DELETE FROM gigs WHERE id IN ('${id(2)}','${id(6)}'); DELETE FROM clients WHERE id='${id(3)}'; DELETE FROM gig_types WHERE id='${id(1)}'; UPDATE companies SET gig_visibility='${oldVisibility}' WHERE id='${cid}'; COMMIT;`);
+try {
+ sql(`BEGIN;
+ INSERT INTO gig_types(id,name,vat_rate,company_id,user_id) VALUES ('${id(1)}','Recompute test',0,'${cid}','${a.owner.id}');
+ INSERT INTO gigs(id,gig_type_id,date,fee,currency,fee_base,company_id,user_id) VALUES ('${id(2)}','${id(1)}','2026-12-01',321,'SEK',0,'${cid}','${a.member.id}'),('${id(6)}','${id(1)}','2026-12-01',777,'SEK',17,'${other}','${a.free.id}');
+ INSERT INTO clients(id,name,company_id,user_id) VALUES ('${id(3)}','Recompute client','${cid}','${a.owner.id}');
+ INSERT INTO invoices(id,client_id,invoice_number,invoice_date,due_date,subtotal,vat_rate,vat_amount,total,currency,total_base,company_id,user_id) VALUES ('${id(4)}','${id(3)}',990002,'2026-12-01','2027-01-01',432,0,0,432,'SEK',0,'${cid}','${a.owner.id}');
+ INSERT INTO expenses(id,date,supplier,amount,currency,amount_base,company_id,user_id) VALUES ('${id(5)}','2026-12-01','Recompute expense',54,'SEK',0,'${cid}','${a.member.id}');
+ UPDATE companies SET gig_visibility='personal' WHERE id='${cid}'; COMMIT;`);
+ const jar=new Map();const client=createServerClient(config.API_URL,config.ANON_KEY,{cookies:{getAll:()=>[...jar].map(([name,value])=>({name,value})),setAll:cs=>cs.forEach(c=>jar.set(c.name,c.value))}});
+ const {error}=await client.auth.signInWithPassword(a.owner);if(error)throw error;
+ const response=await fetch('http://127.0.0.1:3102/api/settings/recompute-base-amounts',{method:'POST',headers:{cookie:[...jar].map(([k,v])=>`${k}=${v}`).join('; ')}});
+ const result=await response.json();assert.equal(response.status,200);assert.deepEqual(result,{success:true,base:'SEK',gigs:1,expenses:1,invoices:1,failures:0});
+ const values=JSON.parse(sql(`SELECT json_build_array((SELECT fee_base FROM gigs WHERE id='${id(2)}'),(SELECT amount_base FROM expenses WHERE id='${id(5)}'),(SELECT total_base FROM invoices WHERE id='${id(4)}'),(SELECT fee_base FROM gigs WHERE id='${id(6)}'));`));
+ assert.deepEqual(values,[321,54,432,17]);
+ console.log('PASS: owner API recomputed private member gig, expense and invoice; other company unchanged.');
+ fs.writeFileSync('../amida/review/implementation-owner-recompute-api-20261204.json',JSON.stringify({local_only:true,response:result,verified_values:values,private_member_gig:true,other_company_unchanged:true},null,2));
+ await client.auth.signOut();
+} finally { cleanup(); }

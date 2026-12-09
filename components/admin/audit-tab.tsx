@@ -75,8 +75,12 @@ export function AuditTab({ users }: Props) {
       if (filterUser) params.set('user_id', filterUser)
       if (filterTable) params.set('table_name', filterTable)
       if (filterAction) params.set('action', filterAction)
-      if (filterFrom) params.set('from', filterFrom)
-      if (filterTo) params.set('to', filterTo)
+      if (filterFrom) params.set('from', new Date(filterFrom + 'T00:00:00').toISOString())
+      if (filterTo) {
+        const end = new Date(filterTo + 'T00:00:00')
+        end.setDate(end.getDate() + 1)
+        params.set('before', end.toISOString())
+      }
 
       const res = await fetch(`/api/admin/audit?${params}`)
       if (res.ok) {

@@ -1,3 +1,4 @@
+import { belongsToGigFolder } from '@/lib/upload/gig-attachment-path'
 import { NextRequest } from 'next/server'
 import { validateApiKey, requireScope } from '@/lib/api-auth'
 import { apiSuccess, apiError } from '@/lib/api-response'
@@ -42,14 +43,25 @@ export async function DELETE(request: NextRequest, { params }: Params) {
 
     if (attError || !attachment) return apiError('Attachment not found', 404)
 
-    // Delete from storage
-    await supabase.storage.from('gig-attachments').remove([attachment.file_path])
+    if (!belongsToGigFolder(attachment.file_path, gig.id)) return apiError('Attachment reference unavailable', 409)
+
+    const access = await supabase.rpc('authorize_api_gig_file', {
+      p_user: auth.userId, p_gig: gig.id, p_attachment: attachmentId, p_path: attachment.file_path,
+    })
+    if (access.error) throw access.error
+    if (!access.data) return apiError('Attachment unavailable', 404)
+
+    const { error: storageError } = await supabase.storage.from('gig-attachments').remove([attachment.file_path])
+
+    if (storageError) return apiError('Could not delete attachment file', 500)
 
     // Delete from database
     const { error: deleteError } = await supabase
       .from('gig_attachments')
       .delete()
       .eq('id', attachmentId)
+      .eq('gig_id', gig.id)
+      .eq('file_path', attachment.file_path)
       .eq('user_id', auth.userId)
 
     if (deleteError) return apiError('Could not delete attachment', 500)

@@ -106,6 +106,7 @@ function chainMock(data: unknown = null, error: unknown = null, count = 0) {
     chain[m] = vi.fn().mockReturnValue(chain)
   }
   chain.single = vi.fn().mockResolvedValue(result)
+  chain.maybeSingle = chain.single
   chain.then = thenFn
   return chain
 }
@@ -754,6 +755,7 @@ describe('POST /api/admin/users/[id]/invite-member', () => {
     const ch = chainMock()
     ch.single.mockResolvedValue({ data: null, error: null })
     const supabase = {
+      rpc: vi.fn().mockResolvedValue({ data: true, error: null }),
       from: vi.fn().mockReturnValue(ch),
       auth: { admin: { createUser: vi.fn() } },
     }
@@ -774,6 +776,7 @@ describe('POST /api/admin/users/[id]/invite-member', () => {
     } as never)
 
     const supabase = {
+      rpc: vi.fn().mockResolvedValue({ data: true, error: null }),
       from: vi.fn().mockImplementation((table: string) => {
         if (table === 'company_members') {
           const ch = chainMock()
@@ -808,6 +811,7 @@ describe('POST /api/admin/users/[id]/invite-member', () => {
     const res = await POST(req as never, makeParams('owner-1'))
     const body = await res.json()
     expect(body.success).toBe(true)
+    expect(supabase.rpc).toHaveBeenCalledWith('complete_admin_user_setup', expect.objectContaining({ p_owner_user_id: 'owner-1' }))
     expect(body.userId).toBe('new-user')
     expect(body.mode).toBe('create')
   })
@@ -819,6 +823,7 @@ describe('POST /api/admin/users/[id]/invite-member', () => {
     } as never)
 
     const supabase = {
+      rpc: vi.fn().mockResolvedValue({ data: true, error: null }),
       from: vi.fn().mockImplementation((table: string) => {
         if (table === 'company_members') {
           const ch = chainMock()
@@ -853,6 +858,7 @@ describe('POST /api/admin/users/[id]/invite-member', () => {
     const res = await POST(req as never, makeParams('owner-1'))
     const body = await res.json()
     expect(body.success).toBe(true)
+    expect(supabase.rpc).toHaveBeenCalledWith('complete_admin_user_setup', expect.objectContaining({ p_owner_user_id: 'owner-1' }))
     expect(body.userId).toBe('invited-user')
     expect(body.mode).toBe('invite')
   })
@@ -866,6 +872,7 @@ describe('POST /api/admin/users/[id]/invite-member', () => {
     const ch = chainMock()
     ch.single.mockResolvedValue({ data: { company_id: 'c1' }, error: null })
     const supabase = {
+      rpc: vi.fn().mockResolvedValue({ data: true, error: null }),
       from: vi.fn().mockReturnValue(ch),
       auth: {
         admin: {

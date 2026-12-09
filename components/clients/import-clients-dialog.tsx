@@ -306,7 +306,7 @@ export function ImportClientsDialog({ open, onOpenChange, onSuccess }: ImportCli
             <div className="rounded-md bg-muted/50 p-3 text-xs text-muted-foreground space-y-1">
               <p className="font-medium">{t('importFormatHint')}</p>
               <p>{t('importFormatColumns')}</p>
-              <code className="block mt-1 text-[11px] bg-muted p-2 rounded">
+              <code className="block mt-1 text-[11px] bg-muted p-2 rounded break-words [overflow-wrap:anywhere]">
                 Namn;Org.nummer;E-post;Adress;Betalningsvillkor
                 <br />
                 Kungliga Filharmonikerna;802005-8915;faktura@konserthuset.se;Stockholm;30
@@ -341,23 +341,23 @@ export function ImportClientsDialog({ open, onOpenChange, onSuccess }: ImportCli
             </div>
 
             <div className="border rounded-md overflow-auto max-h-[400px]">
-              <Table>
+              <Table className="table-fixed">
                 <TableHeader>
                   <TableRow>
-                    <TableHead className="w-[200px]">{t('name')}</TableHead>
-                    <TableHead>{t('orgNumber')}</TableHead>
-                    <TableHead>{t('email')}</TableHead>
-                    <TableHead>{t('address')}</TableHead>
+                    <TableHead className="w-[25%] whitespace-normal">{t('name')}</TableHead>
+                    <TableHead className="w-[22%] whitespace-normal">{t('orgNumber')}</TableHead>
+                    <TableHead className="w-[28%] whitespace-normal">{t('email')}</TableHead>
+                    <TableHead className="whitespace-normal">{t('address')}</TableHead>
                     <TableHead className="w-[40px]"></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {parsedRows.map((row, i) => (
                     <TableRow key={i}>
-                      <TableCell className="font-medium text-sm">{row.name}</TableCell>
-                      <TableCell className="text-sm text-muted-foreground">{row.org_number || '-'}</TableCell>
-                      <TableCell className="text-sm text-muted-foreground">{row.email || '-'}</TableCell>
-                      <TableCell className="text-sm text-muted-foreground truncate max-w-[150px]">
+                      <TableCell className="font-medium text-sm whitespace-normal [overflow-wrap:anywhere]">{row.name}</TableCell>
+                      <TableCell className="text-sm text-muted-foreground whitespace-normal [overflow-wrap:anywhere]">{row.org_number || '-'}</TableCell>
+                      <TableCell className="text-sm text-muted-foreground whitespace-normal [overflow-wrap:anywhere]">{row.email || '-'}</TableCell>
+                      <TableCell className="text-sm text-muted-foreground whitespace-normal [overflow-wrap:anywhere]">
                         {row.address || '-'}
                       </TableCell>
                       <TableCell>

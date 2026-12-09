@@ -12,8 +12,9 @@ import { useDateLocale } from '@/lib/hooks/use-date-locale'
 import { toast } from 'sonner'
 import { useTranslations } from 'next-intl'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { expenseTotals } from '@/lib/currency/expense-totals'
+import { useFormatLocale } from '@/lib/hooks/use-format-locale'
 import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
-import { formatCurrency, type SupportedCurrency } from '@/lib/currency/exchange'
 
 type Expense = {
   id: string
@@ -37,9 +38,11 @@ export function GigReceipts({ gigId, gigTitle, disabled }: GigReceiptsProps) {
   const tc = useTranslations('common')
   const tToast = useTranslations('toast')
   const dateLocale = useDateLocale()
-  const { symbol: baseCurrencySymbol } = useBaseCurrency()
+  const formatLocale = useFormatLocale()
+  const { code: baseCurrency } = useBaseCurrency()
   const [expenses, setExpenses] = useState<Expense[]>([])
   const [loading, setLoading] = useState(true)
+  const [readError, setReadError] = useState(false)
   const [showUploadDialog, setShowUploadDialog] = useState(false)
   const [deleting, setDeleting] = useState<string | null>(null)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
@@ -49,15 +52,20 @@ export function GigReceipts({ gigId, gigTitle, disabled }: GigReceiptsProps) {
   const [refreshKey, setRefreshKey] = useState(0)
 
   useEffect(() => {
+    let cancelled = false
     async function loadExpenses() {
       setLoading(true)
+      setReadError(false)
+      setExpenses([])
       const { data, error } = await supabase
         .from('expenses')
         .select('id, date, supplier, amount, currency, amount_base, category, attachment_url')
         .eq('gig_id', gigId)
         .order('date', { ascending: false })
 
+      if (cancelled) return
       if (error) {
+        setReadError(true)
         console.error('Error loading gig receipts:', error)
       } else {
         setExpenses(data || [])
@@ -65,6 +73,7 @@ export function GigReceipts({ gigId, gigTitle, disabled }: GigReceiptsProps) {
       setLoading(false)
     }
     loadExpenses()
+    return () => { cancelled = true }
   }, [gigId, supabase, refreshKey])
 
   function confirmDelete(expenseId: string) {
@@ -74,7 +83,7 @@ export function GigReceipts({ gigId, gigTitle, disabled }: GigReceiptsProps) {
 
   async function handleDelete(expenseId: string) {
     setDeleting(expenseId)
-    const { error } = await supabase.from('expenses').delete().eq('id', expenseId)
+    const { error } = await supabase.from('expenses').delete().eq('id', expenseId).select('id').single()
 
     if (error) {
       console.error('Error deleting expense:', error)
@@ -85,17 +94,17 @@ export function GigReceipts({ gigId, gigTitle, disabled }: GigReceiptsProps) {
     setDeleting(null)
   }
 
-  const totalAmount = expenses.reduce((sum, e) => sum + (e.amount_base || e.amount), 0)
+  const totals = expenseTotals(expenses, baseCurrency)
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Receipt className="h-4 w-4 text-muted-foreground" />
           <h3 className="font-medium">{t('receipts')}</h3>
           {expenses.length > 0 && (
             <Badge variant="secondary" className="text-xs">
-              {expenses.length} {tc('items')} • {totalAmount.toLocaleString('sv-SE')} {baseCurrencySymbol}
+              {expenses.length} {tc('items')}
             </Badge>
           )}
         </div>
@@ -103,7 +112,7 @@ export function GigReceipts({ gigId, gigTitle, disabled }: GigReceiptsProps) {
           type="button"
           variant="outline"
           size="icon"
-          className="h-7 w-7"
+          className="h-11 w-11 shrink-0"
           aria-label={t('addReceipt')}
           title={t('addReceipt')}
           onClick={() => setShowUploadDialog(true)}
@@ -113,7 +122,10 @@ export function GigReceipts({ gigId, gigTitle, disabled }: GigReceiptsProps) {
         </Button>
       </div>
 
-      {loading ? (
+      {!loading && !readError && totals.length > 0 && <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm tabular-nums">
+        {totals.map(row => <span key={row.currency}>{row.amount.toLocaleString(formatLocale)} {row.currency || '—'}</span>)}
+      </div>}
+      {readError ? <div role="alert" className="text-sm"><p>{t('receiptsLoadError')}</p><Button type="button" variant="outline" onClick={() => setRefreshKey(k => k + 1)}>{t('retryReceipts')}</Button></div> : loading ? (
         <div className="flex items-center justify-center py-4">
           <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
         </div>
@@ -137,15 +149,9 @@ export function GigReceipts({ gigId, gigTitle, disabled }: GigReceiptsProps) {
                 </div>
                 <p className="text-xs text-muted-foreground">
                   {format(parseLocalDate(expense.date), 'PPP', { locale: dateLocale })} •{' '}
-                  {expense.currency && expense.currency !== 'SEK' ? (
-                    <>
-                      {formatCurrency(expense.amount, expense.currency as SupportedCurrency, 'sv-SE')} (
-                      {expense.amount_base?.toLocaleString('sv-SE')} {baseCurrencySymbol})
-                    </>
-                  ) : (
-                    <>
-                      {expense.amount.toLocaleString('sv-SE')} {baseCurrencySymbol}
-                    </>
+                  {expense.amount.toLocaleString(formatLocale)} {expense.currency || '—'}
+                  {expense.currency && expense.currency !== baseCurrency && expense.amount_base !== null && (
+                    <> ({expense.amount_base.toLocaleString(formatLocale)} {baseCurrency})</>
                   )}
                 </p>
               </div>
@@ -165,9 +171,10 @@ export function GigReceipts({ gigId, gigTitle, disabled }: GigReceiptsProps) {
                   type="button"
                   variant="ghost"
                   size="sm"
-                  className="h-8 w-8 p-0"
+                  className="h-11 w-11 p-0"
+                  aria-label={t('deleteReceipt')}
                   onClick={() => confirmDelete(expense.id)}
-                  disabled={deleting === expense.id}
+                  disabled={disabled || deleting === expense.id}
                 >
                   {deleting === expense.id ? (
                     <Loader2 className="h-4 w-4 animate-spin" />

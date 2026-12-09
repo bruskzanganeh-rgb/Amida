@@ -4,6 +4,8 @@ import { useState, useEffect } from 'react'
 import { useTranslations } from 'next-intl'
 import { reminderEmail, emailLang, paymentLine } from '@/lib/invoice-email-templates'
 import { createClient } from '@/lib/supabase/client'
+import { MailReviewNotice } from './mail-review-notice'
+import { useMailRequest } from '@/lib/invoices/use-mail-request'
 import { readJsonSafe } from '@/lib/http'
 import {
   Dialog,
@@ -47,16 +49,10 @@ export function SendReminderDialog({ invoice, open, onOpenChange, onSuccess, rem
   const [email, setEmail] = useState('')
   const [subject, setSubject] = useState('')
   const [message, setMessage] = useState('')
+  const mailRequest = useMailRequest(open,invoice?.id,'reminder')
   const supabase = createClient()
 
   const daysOverdue = invoice ? differenceInDays(new Date(), new Date(invoice.due_date)) : 0
-
-  useEffect(() => {
-    if (open && invoice) {
-      loadCompanyAndPrefill()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadCompanyAndPrefill uses invoice (already in deps); only re-run when dialog opens
-  }, [open, invoice])
 
   async function loadCompanyAndPrefill() {
     if (!invoice) return
@@ -95,18 +91,32 @@ export function SendReminderDialog({ invoice, open, onOpenChange, onSuccess, rem
     setMessage(body)
   }
 
+
+  useEffect(() => {
+    if (open && invoice) {
+      loadCompanyAndPrefill()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadCompanyAndPrefill uses invoice (already in deps); only re-run when dialog opens
+  }, [open, invoice])
+
   async function handleSend() {
-    if (!invoice || !email) {
+    if (!invoice || (!email && !mailRequest.pending)) {
       toast.warning(t('enterEmail'))
       return
     }
 
+    if (!mailRequest.ready || sending) return
     setSending(true)
+    let awaitingDelivery = false
+    let identity: {requestId:string;resume:boolean} | null = null
     try {
+      identity = mailRequest.begin()
+      awaitingDelivery = true
       const response = await fetch('/api/invoices/send-reminder', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          ...identity,
           invoiceId: invoice.id,
           to: email,
           subject,
@@ -114,24 +124,47 @@ export function SendReminderDialog({ invoice, open, onOpenChange, onSuccess, rem
         }),
       })
 
-      const result = await readJsonSafe<{ error?: string }>(response)
+      const result = await readJsonSafe<{ success?: boolean; error?: string; deliveryState?: string; deliveryUnknown?: boolean; archivePending?: boolean; notStarted?: boolean; reminderHistoryPending?: boolean }>(response)
+
+      if (result?.deliveryState === "needs_review") {
+        awaitingDelivery = false
+        mailRequest.markReview(identity.requestId)
+        return
+      }
+      if (!result || result.deliveryUnknown || (response.ok && result.success !== true)) {
+        toast.warning(t('deliveryUnknown'), { duration: 20000 })
+        onOpenChange(false)
+        return
+      }
+      awaitingDelivery = false
 
       if (!response.ok || !result) {
+        // An unavailable journal or rate-limited retry must retain its identity.
+        if (result?.notStarted || (!identity.resume && [400,403].includes(response.status))) mailRequest.clear(identity.requestId)
         throw new Error(result?.error || tr('couldNotSend'))
       }
 
-      toast.success(tr('reminderSent'))
+      if (!result.archivePending && !result.reminderHistoryPending) mailRequest.clear(identity.requestId)
+      if (result.archivePending) toast.warning(t('archivePending'), { duration: 12000 })
+      else if (result.reminderHistoryPending) {
+        toast.warning(tr('reminderHistoryPending'), { duration: 12000 })
+      } else {
+        toast.success(tr('reminderSent'))
+      }
       onSuccess()
       onOpenChange(false)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('errorOccurred'))
+      if (awaitingDelivery) {
+        toast.warning(t('deliveryUnknown'), { duration: 20000 })
+        onOpenChange(false)
+      } else toast.error(err instanceof Error ? err.message : t('errorOccurred'))
     } finally {
       setSending(false)
     }
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => { if (!sending) onOpenChange(next) }}>
       <DialogContent className="sm:max-w-[600px] max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -143,11 +176,15 @@ export function SendReminderDialog({ invoice, open, onOpenChange, onSuccess, rem
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 py-4">
+        {mailRequest.error && <p role="alert">{t('requestStorageUnavailable')}</p>}
+        {mailRequest.reviewId && <MailReviewNotice requestId={mailRequest.reviewId} />}
+        {mailRequest.pending && !mailRequest.reviewId && <p role="status" className="rounded-lg border p-4 text-sm">{t('previousSendPending')}</p>}
+        <fieldset hidden={mailRequest.pending} disabled={sending} className="space-y-4 py-4">
           {/* Email address */}
           <div className="space-y-2">
             <Label htmlFor="reminder-email">{t('to')}</Label>
             <Input
+              className="h-11 md:h-9 text-[16px] md:text-sm"
               id="reminder-email"
               type="email"
               value={email}
@@ -159,13 +196,13 @@ export function SendReminderDialog({ invoice, open, onOpenChange, onSuccess, rem
           {/* Subject */}
           <div className="space-y-2">
             <Label htmlFor="reminder-subject">{t('subject')}</Label>
-            <Input id="reminder-subject" value={subject} onChange={(e) => setSubject(e.target.value)} />
+            <Input className="h-11 md:h-9 text-[16px] md:text-sm" id="reminder-subject" value={subject} onChange={(e) => setSubject(e.target.value)} />
           </div>
 
           {/* Message */}
           <div className="space-y-2">
             <Label htmlFor="reminder-message">{t('message')}</Label>
-            <Textarea id="reminder-message" value={message} onChange={(e) => setMessage(e.target.value)} rows={8} />
+            <Textarea className="text-[16px] md:text-sm" id="reminder-message" value={message} onChange={(e) => setMessage(e.target.value)} rows={8} />
           </div>
 
           {/* Invoice PDF attachment indicator */}
@@ -178,14 +215,14 @@ export function SendReminderDialog({ invoice, open, onOpenChange, onSuccess, rem
               <span className="text-xs text-muted-foreground">{t('attachedAutomatically')}</span>
             </div>
           </div>
-        </div>
+        </fieldset>
 
         <DialogFooter className="flex-col items-stretch gap-2 sm:flex-col">
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => onOpenChange(false)} disabled={sending}>
+          <div className="flex flex-col-reverse justify-end gap-2 sm:flex-row">
+            <Button className="h-11 md:h-9" variant="outline" onClick={() => onOpenChange(false)} disabled={sending}>
               {tc('cancel')}
             </Button>
-            <Button onClick={handleSend} disabled={sending || !email}>
+            <Button className="h-11 md:h-9" onClick={handleSend} disabled={!mailRequest.ready || sending || (!mailRequest.pending && !email)}>
               {sending ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -194,7 +231,7 @@ export function SendReminderDialog({ invoice, open, onOpenChange, onSuccess, rem
               ) : (
                 <>
                   <Bell className="mr-2 h-4 w-4" />
-                  {tr('sendReminder')}
+                  {mailRequest.pending ? t('checkPreviousSend') : tr('sendReminder')}
                 </>
               )}
             </Button>

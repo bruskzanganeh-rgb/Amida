@@ -1,9 +1,12 @@
 'use client'
 
 import { useState, useCallback, useRef, useEffect } from 'react'
+import { documentFilename } from '@/lib/import/document-filename'
 import { useTranslations, useLocale } from 'next-intl'
 import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { useNavigationGuard } from 'nextjs-nav-guard'
 import { Card, CardContent } from '@/components/ui/card'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Input } from '@/components/ui/input'
@@ -26,8 +29,9 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import Link from 'next/link'
-import { ALLOWED_RECEIPT_TYPES, MAX_FILE_SIZE } from '@/lib/upload/file-validation'
+import { ALLOWED_RECEIPT_EXTENSIONS, ALLOWED_RECEIPT_TYPES, MAX_FILE_SIZE } from '@/lib/upload/file-validation'
 import { readJsonSafe } from '@/lib/http'
+import { completedImportIds, mergeImportResults, inspectImportResults } from '@/lib/import/results'
 
 type Step = 'select' | 'review' | 'complete'
 
@@ -50,6 +54,7 @@ type AnalyzedFile = {
   file: File
   type: 'expense' | 'invoice' | 'document'
   confidence: number
+  manual?: boolean
   selected: boolean
   data: ExpenseData | InvoiceData | DocumentData
   suggestedFilename: string
@@ -153,9 +158,11 @@ export default function ImportPage() {
   const t = useTranslations('expense')
   const tc = useTranslations('common')
   const ti = useTranslations('invoice')
+  const td = useTranslations('documents')
   const locale = useLocale()
   const { symbol: baseCurrencySymbol } = useBaseCurrency()
   const [currentStep, setCurrentStep] = useState<Step>('select')
+  const [confirmReset, setConfirmReset] = useState(false)
   const [files, setFiles] = useState<AnalyzedFile[]>([])
   const [analyzing, setAnalyzing] = useState(false)
   const [importing, setImporting] = useState(false)
@@ -213,10 +220,14 @@ export default function ImportPage() {
 
   // Beräkna statistik
   const analyzedFiles = files.filter((f) => f.status === 'done')
-  const selectedFiles = files.filter((f) => f.selected && f.status === 'done')
+  const completedIds = completedImportIds(importResults)
+  const failedImportCount = importResults.filter(result => !result.success && !result.skippedAsDuplicate).length
+  const hasUnsavedFiles = files.some(file => !completedIds.has(file.id))
+  const navigationGuard = useNavigationGuard({ enabled: hasUnsavedFiles })
+
+  const selectedFiles = files.filter((f) => f.selected && f.status === 'done' && !completedIds.has(f.id))
   const expenses = selectedFiles.filter((f) => f.type === 'expense')
   const invoices = selectedFiles.filter((f) => f.type === 'invoice')
-  const documents = selectedFiles.filter((f) => f.type === 'document')
   const duplicates = selectedFiles.filter((f) => f.isDuplicate)
   const analyzeProgress = files.length > 0 ? Math.round((analyzedFiles.length / files.length) * 100) : 0
 
@@ -229,7 +240,7 @@ export default function ImportPage() {
         if (!ALLOWED_RECEIPT_TYPES.includes(file.type as (typeof ALLOWED_RECEIPT_TYPES)[number])) {
           return false
         }
-        if (file.size > MAX_FILE_SIZE) {
+        if (file.size === 0 || file.size > MAX_FILE_SIZE) {
           return false
         }
         return true
@@ -261,7 +272,8 @@ export default function ImportPage() {
       }))
 
       setFiles(newFiles)
-      setError(null)
+      const rejected = Array.from(selectedFiles).filter(file => !validFiles.includes(file))
+      setError(rejected.length ? t('filesNotSelected', { files: rejected.map(file => file.name).join(', ') }) : null)
     },
     [t],
   )
@@ -362,7 +374,7 @@ export default function ImportPage() {
                   type: result.type,
                   confidence: result.confidence,
                   data: finalData,
-                  suggestedFilename: result.suggestedFilename,
+                  suggestedFilename: documentFilename(result.suggestedFilename, f.file.name),
                   status: 'done' as const,
                   usedHistoricalData,
                   historicalMatchCount,
@@ -526,7 +538,7 @@ export default function ImportPage() {
             date: prev.invoiceDate || prev.date || null,
             supplier: prev.clientName || prev.supplier || t('unknownSupplier'),
             subtotal: prev.subtotal || 0,
-            vatRate: prev.vatRate || 25,
+            vatRate: prev.vatRate ?? 25,
             vatAmount: prev.vatAmount || 0,
             total: prev.total || 0,
             currency: 'SEK',
@@ -541,7 +553,7 @@ export default function ImportPage() {
             invoiceDate: prev.date || prev.invoiceDate || new Date().toISOString().split('T')[0],
             dueDate: prev.dueDate || new Date().toISOString().split('T')[0],
             subtotal: prev.subtotal || 0,
-            vatRate: prev.vatRate || 25,
+            vatRate: prev.vatRate ?? 25,
             vatAmount: prev.vatAmount || 0,
             total: prev.total || 0,
           }
@@ -557,6 +569,17 @@ export default function ImportPage() {
     )
   }
 
+  function reviewManualDocuments() {
+    if (analyzing || importing) return
+    setFiles(previous => previous.map(file => ({
+      ...file, type: 'document', status: 'done', selected: true, manual: true,
+      data: { category: 'other', description: '', documentDate: null },
+      suggestedFilename: file.file.name, confidence: 0, error: undefined,
+    })))
+    setError(null)
+    setCurrentStep('review')
+  }
+
   // Importera valda filer
   const handleImport = async () => {
     if (selectedFiles.length === 0) {
@@ -566,7 +589,6 @@ export default function ImportPage() {
 
     setImporting(true)
     setError(null)
-    setImportResults([])
 
     try {
       // Dela upp filerna i mindre grupper så varje request håller sig under
@@ -586,7 +608,7 @@ export default function ImportPage() {
       }
       if (current.length > 0) chunks.push(current)
 
-      const allResults: ImportResult[] = []
+      let allResults: ImportResult[] = [...importResults]
 
       for (const chunk of chunks) {
         const formData = new FormData()
@@ -595,13 +617,13 @@ export default function ImportPage() {
           id: f.id,
           type: f.type,
           data: f.data,
-          suggestedFilename: f.suggestedFilename,
+          suggestedFilename: documentFilename(f.suggestedFilename, f.file.name),
         }))
         formData.append('metadata', JSON.stringify(metadata))
         formData.append('skipDuplicates', 'false')
 
         chunk.forEach((f) => {
-          formData.append(`file_${f.id}`, f.file)
+          formData.append(`file_${f.id}`, f.file, f.type === 'document' ? documentFilename(f.suggestedFilename, f.file.name) : f.file.name)
         })
 
         const response = await fetch('/api/import/batch', {
@@ -616,7 +638,15 @@ export default function ImportPage() {
           throw new Error(result?.error || t('importServerError', { status: response.status || 0 }))
         }
 
-        allResults.push(...(result.results || []))
+        const inspected = inspectImportResults(result.results, chunk.map(file => file.id))
+        const chunkResults = inspected.acknowledged
+        allResults = mergeImportResults(allResults, chunkResults)
+        // Retain every acknowledged result even if a later request fails.
+        // Successfully saved/skipped files must not be sent again on retry.
+        setImportResults([...allResults])
+        const finishedIds = completedImportIds(chunkResults)
+        setFiles(previous => previous.map(file => finishedIds.has(file.id) ? { ...file, selected: false } : file))
+        if (!inspected.complete) throw new Error(t('importUnconfirmed'))
       }
 
       setImportResults(allResults)
@@ -634,64 +664,55 @@ export default function ImportPage() {
         toast.warning(t('importPartialSuccess', { succeeded, failed }))
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('importFailed'))
-      toast.error(t('importFailed'))
+      // A transport failure can happen after the server committed the import.
+      // Do not imply that nothing was saved or encourage a blind retry.
+      setError(err instanceof TypeError ? t('importUnconfirmed') : err instanceof Error ? err.message : t('importFailed'))
     } finally {
       setImporting(false)
     }
   }
 
   // Återställ
-  const handleReset = () => {
+  const resetImport = () => {
     setFiles([])
     setCurrentStep('select')
     setImportResults([])
     setError(null)
+    setAmountDrafts({})
+    setConfirmReset(false)
+  }
+  const handleReset = () => {
+    if (importing || analyzing) return
+    if (hasUnsavedFiles) setConfirmReset(true)
+    else resetImport()
   }
 
   return (
     <div className="container mx-auto py-8 space-y-8 max-w-5xl">
-      {/* Progress stepper header */}
-
-      {/* Progress stepper - modern */}
-      <div className="flex items-center justify-center gap-4 py-4">
+      <ConfirmDialog open={navigationGuard.active} onOpenChange={open => { if (!open) navigationGuard.reject() }}
+        title={t('discardImportTitle')} description={t(importing || analyzing ? 'importInProgressLeave' : 'discardImportDescription')}
+        cancelLabel={t('keepReviewing')} confirmLabel={t('discardImport')}
+        confirmDisabled={importing || analyzing}
+        variant="destructive" onConfirm={navigationGuard.accept} />
+      <ConfirmDialog open={confirmReset} onOpenChange={setConfirmReset}
+        title={t('discardImportTitle')} description={t('discardImportDescription')}
+        cancelLabel={t('keepReviewing')} confirmLabel={t('discardImport')}
+        variant="destructive" onConfirm={resetImport} />
+      <ol className="flex items-center justify-center gap-3 px-1 sm:gap-6">
         {[
-          { step: 'select', label: t('selectFiles'), num: 1 },
-          { step: 'review', label: t('review'), num: 2 },
-          { step: 'complete', label: t('done'), num: 3 },
-        ].map((item, index) => {
-          const isActive = currentStep === item.step
-          const isComplete =
-            (item.step === 'select' && currentStep !== 'select') ||
-            (item.step === 'review' && currentStep === 'complete')
-
-          return (
-            <div key={item.step} className="flex items-center">
-              {index > 0 && (
-                <div
-                  className={`w-16 h-0.5 mr-4 transition-colors ${isComplete || isActive ? 'bg-primary' : 'bg-muted'}`}
-                />
-              )}
-              <div className="flex items-center gap-3">
-                <div
-                  className={`
-                  w-10 h-10 rounded-full flex items-center justify-center text-sm font-semibold
-                  transition-all duration-300
-                  ${isComplete ? 'bg-green-500 text-white' : ''}
-                  ${isActive ? 'bg-primary text-primary-foreground ring-4 ring-primary/20' : ''}
-                  ${!isActive && !isComplete ? 'bg-muted text-muted-foreground' : ''}
-                `}
-                >
-                  {isComplete ? <CheckCircle2 className="h-5 w-5" /> : item.num}
-                </div>
-                <span className={`text-sm font-medium ${isActive ? 'text-foreground' : 'text-muted-foreground'}`}>
-                  {item.label}
-                </span>
-              </div>
-            </div>
-          )
-        })}
-      </div>
+          { step: 'select', label: t('selectFiles') },
+          { step: 'review', label: t('review') },
+          { step: 'complete', label: t('done') },
+        ].map((item, index) => (
+          <li key={item.step} aria-current={currentStep === item.step ? 'step' : undefined}
+            className={`flex min-w-0 items-center gap-1.5 text-xs sm:text-sm ${currentStep === item.step ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}>
+            <span aria-hidden="true" className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${currentStep === item.step ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
+              {(currentStep === 'complete' && item.step !== 'complete') || (currentStep === 'review' && item.step === 'select') ? <CheckCircle2 className="h-4 w-4" /> : index + 1}
+            </span>
+            {item.label}
+          </li>
+        ))}
+      </ol>
 
       {error && (
         <Alert variant="destructive">
@@ -705,59 +726,37 @@ export default function ImportPage() {
         <Card className="overflow-hidden">
           <CardContent className="p-0">
             <div
-              className={`
-                relative p-16 text-center cursor-pointer transition-all duration-300
-                ${isDragging ? 'bg-primary/5 border-primary' : 'hover:bg-muted/50'}
-              `}
-              onDrop={handleDrop}
+              onDrop={event => {
+                if (analyzing) event.preventDefault()
+                else handleDrop(event)
+              }}
               onDragOver={handleDragOver}
               onDragLeave={handleDragLeave}
-              onClick={() => fileInputRef.current?.click()}
+              className={isDragging && !analyzing ? 'bg-primary/5' : undefined}
             >
-              {/* Gradient border effect */}
-              <div
-                className={`
-                absolute inset-0 rounded-lg transition-opacity duration-300
-                ${isDragging ? 'opacity-100' : 'opacity-0'}
-              `}
-                style={{
-                  background: 'linear-gradient(135deg, hsl(var(--primary)) 0%, hsl(var(--primary)/0.5) 100%)',
-                  padding: '2px',
-                  WebkitMask: 'linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0)',
-                  WebkitMaskComposite: 'xor',
-                  maskComposite: 'exclude',
+              <button type="button" disabled={analyzing}
+                aria-describedby="import-file-formats"
+                onClick={() => fileInputRef.current?.click()}
+                className="flex w-full items-center justify-center gap-2 rounded-lg px-4 py-4 font-medium hover:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2">
+                <Upload aria-hidden="true" className="h-5 w-5" />
+                {t(files.length ? 'changeFileSelection' : 'selectFiles')}
+              </button>
+              <p id="import-file-formats" className="px-4 pb-4 text-center text-xs text-muted-foreground">
+                <span className="hidden sm:inline">{t('dragAndDropFiles')}. </span>
+                {t('fileFormatsWithSize')}
+              </p>
+              <input ref={fileInputRef} type="file" multiple disabled={analyzing}
+                accept={ALLOWED_RECEIPT_EXTENSIONS} className="hidden"
+                onChange={event => {
+                  if (event.target.files?.length) handleFileSelect(event.target.files)
+                  event.target.value = ''
                 }}
-              />
-
-              <div
-                className={`
-                mx-auto w-20 h-20 rounded-full bg-muted flex items-center justify-center mb-6
-                transition-transform duration-300
-                ${isDragging ? 'scale-110' : ''}
-              `}
-              >
-                <Upload
-                  className={`h-10 w-10 transition-colors ${isDragging ? 'text-primary' : 'text-muted-foreground'}`}
-                />
-              </div>
-
-              <p className="text-xl font-semibold mb-2">{t('dragAndDropFiles')}</p>
-              <p className="text-muted-foreground mb-4">{t('orClickToSelect')}</p>
-              <p className="text-sm text-muted-foreground/70">{t('fileFormatsWithSize')}</p>
-
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                accept=".pdf,.jpg,.jpeg,.png,.webp,.gif"
-                className="hidden"
-                onChange={(e) => handleFileSelect(e.target.files)}
               />
             </div>
 
             {files.length > 0 && (
               <div className="border-t p-6 bg-muted/30">
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-medium">{t('filesSelected', { count: files.length })}</span>
                     {Object.keys(supplierMapping).length > 0 && (
@@ -767,6 +766,7 @@ export default function ImportPage() {
                       </span>
                     )}
                   </div>
+                  <div className="flex flex-col gap-2">
                   <Button onClick={analyzeFiles} disabled={analyzing} size="lg">
                     {analyzing ? (
                       <>
@@ -780,6 +780,10 @@ export default function ImportPage() {
                       </>
                     )}
                   </Button>
+                    <Button variant="ghost" onClick={reviewManualDocuments} disabled={analyzing || importing}>
+                      {t('attachDocumentsManually')}
+                    </Button>
+                  </div>
                 </div>
 
                 {/* File list with progress */}
@@ -788,7 +792,7 @@ export default function ImportPage() {
                     <div
                       key={file.id}
                       className={`
-                        flex items-center gap-3 p-3 rounded-lg transition-all
+                        flex flex-wrap items-center gap-3 p-3 rounded-lg transition-all
                         ${file.status === 'analyzing' ? 'bg-primary/5 ring-1 ring-primary/20' : 'bg-background'}
                       `}
                     >
@@ -812,37 +816,18 @@ export default function ImportPage() {
       {currentStep === 'review' && (
         <div className="space-y-6">
           {/* Summary row */}
-          <div className="grid grid-cols-4 gap-3">
-            <Card className="bg-gradient-to-br from-background to-muted/30">
-              <CardContent className="p-4">
-                <p className="text-xs text-muted-foreground uppercase tracking-wide">{t('analyzed')}</p>
-                <p className="text-3xl font-bold">{analyzedFiles.length}</p>
-              </CardContent>
-            </Card>
-            <Card className="bg-gradient-to-br from-orange-50 to-orange-100/50 dark:from-orange-950/20 dark:to-orange-900/10">
-              <CardContent className="p-4">
-                <p className="text-xs text-orange-600 dark:text-orange-400 uppercase tracking-wide flex items-center gap-1">
-                  <Receipt className="h-3 w-3" /> {t('expenses')}
-                </p>
-                <p className="text-3xl font-bold text-orange-600 dark:text-orange-400">{expenses.length}</p>
-              </CardContent>
-            </Card>
-            <Card className="bg-gradient-to-br from-blue-50 to-blue-100/50 dark:from-blue-950/20 dark:to-blue-900/10">
-              <CardContent className="p-4">
-                <p className="text-xs text-blue-600 dark:text-blue-400 uppercase tracking-wide flex items-center gap-1">
-                  <FileText className="h-3 w-3" /> {ti('invoices')}
-                </p>
-                <p className="text-3xl font-bold text-blue-600 dark:text-blue-400">{invoices.length}</p>
-              </CardContent>
-            </Card>
-            <Card className="bg-gradient-to-br from-amber-50 to-amber-100/50 dark:from-amber-950/20 dark:to-amber-900/10">
-              <CardContent className="p-4">
-                <p className="text-xs text-amber-600 dark:text-amber-400 uppercase tracking-wide flex items-center gap-1">
-                  <AlertTriangle className="h-3 w-3" /> {t('duplicates')}
-                </p>
-                <p className="text-3xl font-bold text-amber-600 dark:text-amber-400">{duplicates.length}</p>
-              </CardContent>
-            </Card>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-2 rounded-lg border bg-background p-3">
+            {[
+              { label: t('readyToReview'), count: analyzedFiles.length },
+              { label: t('expenses'), count: expenses.length },
+              { label: ti('invoices'), count: invoices.length },
+              { label: t('duplicates'), count: duplicates.length },
+            ].map(({ label, count }) => (
+              <div key={label} className="flex items-center justify-between gap-2 text-sm">
+                <span className="text-muted-foreground">{label}</span>
+                <span className="font-semibold tabular-nums">{count}</span>
+              </div>
+            ))}
           </div>
 
           {/* Inline editable file cards */}
@@ -860,7 +845,7 @@ export default function ImportPage() {
                 >
                   <div className="p-4">
                     {/* Top row: checkbox, type, filename, badges, delete */}
-                    <div className="flex items-center gap-3 mb-3">
+                    <div className="flex flex-wrap items-center gap-3 mb-3">
                       <Checkbox
                         checked={file.selected}
                         onCheckedChange={(checked) => updateFile(file.id, { selected: !!checked })}
@@ -868,11 +853,11 @@ export default function ImportPage() {
 
                       <Select
                         value={file.type}
-                        onValueChange={(value: 'expense' | 'invoice') => changeFileType(file.id, value)}
+                        onValueChange={(value: 'expense' | 'invoice' | 'document') => changeFileType(file.id, value)}
                       >
                         <SelectTrigger
                           className={`
-                        h-7 w-24 text-xs font-semibold border-0
+                        h-9 w-32 shrink-0 text-xs font-semibold border-0
                         ${
                           file.type === 'expense'
                             ? 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400'
@@ -891,7 +876,7 @@ export default function ImportPage() {
                         </SelectContent>
                       </Select>
 
-                      <span className="text-sm font-medium truncate flex-1">{file.file.name}</span>
+                      <span className="text-sm font-medium break-words min-w-0 basis-full sm:basis-auto sm:flex-1">{file.file.name}</span>
 
                       <div className="flex items-center gap-2">
                         {/* Confidence badge */}
@@ -899,7 +884,7 @@ export default function ImportPage() {
                           className={`
                         text-xs px-2 py-0.5 rounded-full
                         ${
-                          file.confidence >= 0.9
+                          file.manual ? 'bg-muted text-muted-foreground' : file.confidence >= 0.9
                             ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
                             : file.confidence >= 0.7
                               ? 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
@@ -907,7 +892,7 @@ export default function ImportPage() {
                         }
                       `}
                         >
-                          {Math.round(file.confidence * 100)}% {t('confident')}
+                          {file.manual ? t('manualDocument') : `${Math.round(file.confidence * 100)}% ${t('confident')}`}
                         </span>
 
                         {/* Historical data badge */}
@@ -968,9 +953,9 @@ export default function ImportPage() {
 
                     {/* Inline editable fields */}
                     {file.type === 'expense' ? (
-                      <div className="ml-8 space-y-3">
+                      <div className="md:ml-8 space-y-3">
                         {/* Main row: 4 columns */}
-                        <div className="grid grid-cols-[120px_1fr_180px_160px] gap-3 items-end">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[120px_minmax(0,1fr)_180px_160px] gap-3 items-end">
                           <div>
                             <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
                               {t('date')}
@@ -1061,7 +1046,7 @@ export default function ImportPage() {
 
                         {/* Expandable VAT details section */}
                         {file.showVatDetails && (
-                          <div className="grid grid-cols-4 gap-3 p-3 rounded-lg bg-muted/50 border">
+                          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 p-3 rounded-lg bg-muted/50 border">
                             <div>
                               <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
                                 {t('currency')}
@@ -1142,7 +1127,17 @@ export default function ImportPage() {
                         )}
                       </div>
                     ) : file.type === 'document' ? (
-                      <div className="grid grid-cols-[200px_1fr] gap-3 ml-8">
+                      <div className="grid grid-cols-1 md:grid-cols-[200px_1fr] gap-3 md:ml-8">
+                        <div>
+                          <label htmlFor={`document-date-${file.id}`} className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">{td('documentDate')}</label>
+                          <Input id={`document-date-${file.id}`} type="date" value={(file.data as DocumentData).documentDate || ''}
+                            onChange={event => updateFileData(file.id, { documentDate: event.target.value || null })} className="h-9 mt-1" />
+                        </div>
+                        <div>
+                          <label htmlFor={`document-name-${file.id}`} className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">{td('fileName')}</label>
+                          <Input id={`document-name-${file.id}`} value={file.suggestedFilename}
+                            onChange={event => updateFile(file.id, { suggestedFilename: event.target.value })} className="h-9 mt-1" />
+                        </div>
                         <div>
                           <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
                             {t('category')}
@@ -1177,7 +1172,7 @@ export default function ImportPage() {
                         </div>
                       </div>
                     ) : (
-                      <div className="grid grid-cols-6 gap-3 ml-8">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 md:ml-8">
                         <div>
                           <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
                             {ti('invoiceNumberShort')}
@@ -1190,7 +1185,7 @@ export default function ImportPage() {
                             className="h-9 mt-1 font-mono"
                           />
                         </div>
-                        <div className="col-span-2">
+                        <div className="sm:col-span-2">
                           <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
                             {ti('customer')}
                           </label>
@@ -1264,7 +1259,7 @@ export default function ImportPage() {
 
           {/* Actions */}
           <div className="flex justify-between pt-4">
-            <Button variant="outline" onClick={handleReset}>
+            <Button variant="outline" onClick={handleReset} disabled={importing || analyzing}>
               <ArrowLeft className="mr-2 h-4 w-4" />
               {t('startOver')}
             </Button>
@@ -1291,19 +1286,22 @@ export default function ImportPage() {
           <CardContent className="pt-12 pb-8">
             {/* Success animation */}
             <div className="relative inline-flex mb-6">
+              {failedImportCount > 0 ? <AlertTriangle className="h-12 w-12 text-amber-600" /> : <>
               <div className="w-20 h-20 rounded-full bg-green-100 dark:bg-green-900/30 flex items-center justify-center">
                 <CheckCircle2 className="h-10 w-10 text-green-500" />
               </div>
               <div className="absolute -top-1 -right-1 w-6 h-6 rounded-full bg-green-500 flex items-center justify-center animate-bounce">
                 <Sparkles className="h-3 w-3 text-white" />
               </div>
+              </>}
             </div>
 
-            <h2 className="text-2xl font-bold mb-2">{t('importComplete')}</h2>
+            <h2 className="text-2xl font-bold mb-2">{t(failedImportCount > 0 ? 'importNeedsReview' : 'importComplete')}</h2>
             <p className="text-muted-foreground mb-8">
-              {t('importCompleteDescription', {
+              {t('importResultSummary', {
                 succeeded: importResults.filter((r) => r.success).length,
-                total: importResults.length,
+                failed: failedImportCount,
+                skipped: importResults.filter(result => result.skippedAsDuplicate).length,
               })}
             </p>
 
@@ -1313,7 +1311,7 @@ export default function ImportPage() {
                 <div
                   key={result.fileId}
                   className={`
-                    flex items-center gap-3 p-3 rounded-lg
+                    flex flex-wrap items-center gap-3 p-3 rounded-lg
                     ${result.success ? 'bg-green-50 dark:bg-green-950/20' : result.skippedAsDuplicate ? 'bg-amber-50 dark:bg-amber-950/20' : 'bg-red-50 dark:bg-red-950/20'}
                   `}
                 >
@@ -1328,14 +1326,17 @@ export default function ImportPage() {
                   {result.skippedAsDuplicate && (
                     <span className="text-xs text-amber-600 dark:text-amber-400">{t('duplicate')}</span>
                   )}
-                  {result.error && <span className="text-xs text-red-600 dark:text-red-400">{result.error}</span>}
+                  {result.error && <span className="basis-full break-words text-xs text-red-600 dark:text-red-400">{result.error}</span>}
                 </div>
               ))}
             </div>
 
             {/* Action buttons */}
-            <div className="flex justify-center gap-3">
-              <Button onClick={handleReset} size="lg">
+            <div className="flex flex-wrap justify-center gap-3">
+              {hasUnsavedFiles && <Button onClick={() => { setError(null); setCurrentStep('review') }} size="lg">
+                {t('reviewRemainingFiles')}
+              </Button>}
+              <Button variant={hasUnsavedFiles ? 'outline' : 'default'} onClick={handleReset} size="lg">
                 <Upload className="mr-2 h-4 w-4" />
                 {t('importMore')}
               </Button>

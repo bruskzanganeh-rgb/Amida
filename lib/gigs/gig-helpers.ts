@@ -78,7 +78,7 @@ export function sortGigs(gigs: Gig[], config: SortConfig): Gig[] {
 }
 
 export function formatGigDates(gig: Gig, locale: Locale): string {
-  if (!gig.total_days || gig.total_days === 1) {
+  if (!gig.total_days || gig.total_days === 1 || !gig.start_date || !gig.end_date) {
     return format(parseLocalDate(gig.date), 'PPP', { locale })
   }
 

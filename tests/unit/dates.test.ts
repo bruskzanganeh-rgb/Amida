@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { parseLocalDate, formatYMD, todayInTimeZone, yearFromDateString } from '@/lib/dates'
+import { daysUntilDate, parseLocalDate, formatYMD, todayInTimeZone, yearFromDateString } from '@/lib/dates'
 
 describe('parseLocalDate', () => {
   it('keeps the calendar day for a date-only string (no UTC off-by-one)', () => {
@@ -39,5 +39,20 @@ describe('todayInTimeZone', () => {
   it('falls back to local day for an invalid timezone', () => {
     const instant = new Date('2026-06-15T12:00:00Z')
     expect(todayInTimeZone('Not/AZone', instant)).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+  })
+})
+
+
+describe('invoice calendar deadlines', () => {
+  it.each([0, 12, 23])('does not truncate tomorrow or yesterday at hour %i', hour => {
+    const now = new Date(2026, 11, 31, hour, 59)
+    expect(daysUntilDate('2026-12-31', now)).toBe(0)
+    expect(daysUntilDate('2027-01-01', now)).toBe(1)
+    expect(daysUntilDate('2026-12-30', now)).toBe(-1)
+  })
+  it.each(['2026-03-29', '2026-10-25', '2026-03-08', '2026-11-01'])('keeps whole days across DST: %s', day => {
+    const now = parseLocalDate(day)
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+    expect(daysUntilDate(formatYMD(tomorrow), now)).toBe(1)
   })
 })

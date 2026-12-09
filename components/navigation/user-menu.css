@@ -1,0 +1,8 @@
+.account-menu-symbol { display: none; }
+@media (max-width: 639px) {
+  .account-menu-company { display: none; }
+}
+@media (max-width: 374px) {
+  .account-menu-symbol { display: block; }
+  .account-menu-name { display: none; }
+}

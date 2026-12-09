@@ -9,7 +9,7 @@
 import { describe, it, expect } from 'vitest'
 import { authFetch, getAdminClient } from './helpers'
 
-const BASE_URL = 'http://localhost:3000'
+import {BASE_URL} from './local-config'
 
 describe('GET /api/admin/stats', () => {
   it('returns platform statistics for admin user', async () => {
@@ -17,10 +17,6 @@ describe('GET /api/admin/stats', () => {
 
     // If test owner is admin, should return 200
     // If not admin, will return 403 — skip gracefully
-    if (res.status === 403) {
-      console.warn('Test owner is not admin — skipping admin stats test')
-      return
-    }
 
     expect(res.status).toBe(200)
     const data = await res.json()
@@ -38,10 +34,6 @@ describe('GET /api/admin/users', () => {
   it('returns users list for admin user', async () => {
     const res = await authFetch('/api/admin/users')
 
-    if (res.status === 403) {
-      console.warn('Test owner is not admin — skipping admin users test')
-      return
-    }
 
     expect(res.status).toBe(200)
     const data = await res.json()
@@ -62,10 +54,6 @@ describe('GET /api/admin/config', () => {
   it('returns platform config for admin user', async () => {
     const res = await authFetch('/api/admin/config')
 
-    if (res.status === 403) {
-      console.warn('Test owner is not admin — skipping admin config test')
-      return
-    }
 
     expect(res.status).toBe(200)
     const data = await res.json()
@@ -81,7 +69,7 @@ describe('GET /api/admin/config', () => {
 })
 
 describe('PUT /api/admin/config', () => {
-  const testKey = 'e2e_test_config_key'
+  const testKey = process.env.AMIDA_TEST_CONFIG_KEY!
   const testValue = `test-value-${Date.now()}`
 
   it('updates a config value', async () => {
@@ -90,10 +78,6 @@ describe('PUT /api/admin/config', () => {
       body: JSON.stringify({ key: testKey, value: testValue }),
     })
 
-    if (res.status === 403) {
-      console.warn('Test owner is not admin — skipping admin config update test')
-      return
-    }
 
     expect(res.status).toBe(200)
     const data = await res.json()

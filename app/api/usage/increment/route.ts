@@ -20,12 +20,17 @@ export async function POST(request: Request) {
   const { type } = parsed.data
 
   // Check limit first
-  const { allowed } = await checkUsageLimit(user.id, type)
+  const { allowed, limit } = await checkUsageLimit(user.id, type)
   if (!allowed) {
     return NextResponse.json({ error: 'Limit reached' }, { status: 403 })
   }
 
-  await incrementUsage(user.id, type)
+  try {
+    await incrementUsage(user.id, type, limit)
+  } catch (error) {
+    const reached = error instanceof Error && error.message === 'Usage limit reached'
+    return NextResponse.json({ error: reached ? 'Limit reached' : 'Usage could not be recorded' }, { status: reached ? 403 : 503 })
+  }
 
   return NextResponse.json({ ok: true })
 }

@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+// @vitest-environment node
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 // ---------------------------------------------------------------------------
 // Mocks — must be declared before imports
@@ -54,43 +55,6 @@ vi.mock('@/lib/expenses/categories', () => ({
   categoryLabelStatic: vi.fn((cat: string) => cat || 'other'),
 }))
 
-vi.mock('jszip', () => {
-  return {
-    default: class MockJSZip {
-      file() {}
-      generateAsync() {
-        return Promise.resolve(new ArrayBuffer(8))
-      }
-    },
-  }
-})
-
-vi.mock('pdf-lib', () => {
-  const mockPage = {
-    drawText: () => {},
-    drawRectangle: () => {},
-    drawImage: () => {},
-    getSize: () => ({ width: 595, height: 842 }),
-  }
-  const mockDoc = {
-    embedFont: () => Promise.resolve({}),
-    addPage: () => mockPage,
-    embedPng: () => Promise.resolve({ scale: () => ({ width: 100, height: 100 }) }),
-    embedJpg: () => Promise.resolve({ scale: () => ({ width: 100, height: 100 }) }),
-    copyPages: () => Promise.resolve([]),
-    getPageIndices: () => [],
-    save: () => Promise.resolve(new Uint8Array([1, 2, 3])),
-  }
-  return {
-    PDFDocument: {
-      create: () => Promise.resolve(mockDoc),
-      load: vi.fn(),
-    },
-    rgb: () => ({}),
-    StandardFonts: { Helvetica: 'Helvetica', HelveticaBold: 'HelveticaBold' },
-  }
-})
-
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { rateLimit } from '@/lib/rate-limit'
@@ -120,6 +84,7 @@ function mockAuthClient(user: ReturnType<typeof mockUser> | null = mockUser()) {
 
 function mockAdminClient() {
   return {
+    rpc: vi.fn(async (name: string) => ({data: name === "begin_account_external_operation" ? "operation" : true, error: null})),
     from: vi.fn(),
     storage: {
       from: vi.fn().mockReturnValue({
@@ -159,6 +124,7 @@ function chainMock(data: unknown = null, error: unknown = null) {
   for (const m of methods) {
     chain[m] = vi.fn().mockReturnValue(chain)
   }
+  chain.maybeSingle = vi.fn().mockResolvedValue(result)
   chain.single = vi.fn().mockResolvedValue(result)
   chain.then = thenFn
   return chain
@@ -412,6 +378,8 @@ describe('POST /api/expenses/bulk-delete', () => {
 // ---------------------------------------------------------------------------
 
 describe('GET /api/expenses/[id]/attachment', () => {
+  beforeEach(() => vi.stubEnv('NEXT_PUBLIC_SUPABASE_URL', 'https://proj.supabase.co'))
+  afterEach(() => vi.unstubAllEnvs())
   beforeEach(() => vi.clearAllMocks())
 
   it('returns 401 when not authenticated', async () => {
@@ -465,14 +433,12 @@ describe('GET /api/expenses/[id]/attachment', () => {
     client.from.mockReturnValue(ch)
     vi.mocked(createClient).mockResolvedValue(client as never)
 
-    const admin = mockAdminClient()
-    admin.storage.from.mockReturnValue({
+    client.storage.from.mockReturnValue({
       createSignedUrl: vi.fn().mockResolvedValue({
         data: { signedUrl: 'https://signed-url.example.com' },
         error: null,
       }),
     } as never)
-    vi.mocked(createAdminClient).mockReturnValue(admin as never)
 
     const { GET } = await import('@/app/api/expenses/[id]/attachment/route')
     const req = makeRequest('http://localhost/api/expenses/abc/attachment')
@@ -495,14 +461,12 @@ describe('GET /api/expenses/[id]/attachment', () => {
     client.from.mockReturnValue(ch)
     vi.mocked(createClient).mockResolvedValue(client as never)
 
-    const admin = mockAdminClient()
-    admin.storage.from.mockReturnValue({
+    client.storage.from.mockReturnValue({
       createSignedUrl: vi.fn().mockResolvedValue({
         data: null,
         error: { message: 'Storage error' },
       }),
     } as never)
-    vi.mocked(createAdminClient).mockReturnValue(admin as never)
 
     const { GET } = await import('@/app/api/expenses/[id]/attachment/route')
     const req = makeRequest('http://localhost/api/expenses/abc/attachment')
@@ -591,7 +555,7 @@ describe('DELETE /api/expenses/[id]/attachment', () => {
       data: { attachment_url: 'https://proj.supabase.co/storage/v1/object/public/expenses/receipts/2025/test.jpg' },
       error: null,
     })
-    const updateCh = chainMock(null, null)
+    const updateCh = chainMock({ id: 'abc' }, null)
     client.from.mockReturnValueOnce(fetchCh).mockReturnValueOnce(updateCh)
     admin.storage.from.mockReturnValue({
       remove: vi.fn().mockResolvedValue({ error: null }),
@@ -605,7 +569,7 @@ describe('DELETE /api/expenses/[id]/attachment', () => {
     expect(body.success).toBe(true)
   })
 
-  it('returns 500 when update fails after delete', async () => {
+  it('preserves the file when detaching fails', async () => {
     const client = mockAuthClient()
     vi.mocked(createClient).mockResolvedValue(client as never)
 
@@ -676,6 +640,7 @@ describe('POST /api/expenses/[id]/attachment', () => {
 
   it('returns 403 when storage quota exceeded', async () => {
     const client = mockAuthClient()
+    client.from.mockReturnValue(chainMock({user_id:'user-1',company_id:'company',attachment_url:null,date:'2026-01-15'}))
     vi.mocked(createClient).mockResolvedValue(client as never)
     vi.mocked(createAdminClient).mockReturnValue(mockAdminClient() as never)
     vi.mocked(checkStorageQuota).mockResolvedValue({ allowed: false } as never)
@@ -702,13 +667,13 @@ describe('POST /api/expenses/[id]/attachment', () => {
 
     const admin = mockAdminClient()
     // Expense fetch
-    const fetchCh = chainMock({ attachment_url: null, date: '2026-01-15' }, null)
+    const fetchCh = chainMock({ user_id: 'user-1', company_id:'company', attachment_url: null, date: '2026-01-15' }, null)
     fetchCh.single = vi.fn().mockResolvedValue({
-      data: { attachment_url: null, date: '2026-01-15' },
+      data: { user_id: 'user-1', company_id:'company', attachment_url: null, date: '2026-01-15' },
       error: null,
     })
     // Update chain
-    const updateCh = chainMock(null, null)
+    const updateCh = chainMock({ id: 'abc' }, null)
     client.from.mockReturnValueOnce(fetchCh).mockReturnValueOnce(updateCh)
     admin.storage.from.mockReturnValue({
       upload: vi.fn().mockResolvedValue({ error: null }),
@@ -736,18 +701,28 @@ describe('POST /api/expenses/[id]/attachment', () => {
 // 5. expenses/create-with-receipt POST
 // ---------------------------------------------------------------------------
 
+function withReceiptCompany(client: ReturnType<typeof mockAuthClient>) {
+  const originalFrom = client.from
+  return { ...client, from: vi.fn((table: string) => {
+    if (table === 'company_members') return chainMock({ company_id: 'company-test' })
+    if (table === 'companies') return chainMock({ base_currency: 'SEK' })
+    return originalFrom(table)
+  }) }
+}
+
 describe('POST /api/expenses/create-with-receipt', () => {
   beforeEach(() => vi.clearAllMocks())
 
   it('returns 401 when not authenticated', async () => {
     const client = mockAuthClient(null)
-    vi.mocked(createClient).mockResolvedValue(client as never)
+    vi.mocked(createClient).mockResolvedValue(withReceiptCompany(client) as never)
 
     const { POST } = await import('@/app/api/expenses/create-with-receipt/route')
     const form = new FormData()
     form.append('date', '2026-01-01')
     form.append('supplier', 'Test')
     form.append('amount', '100')
+    form.append('currency', 'SEK')
     const req = makeRequest('http://localhost/api/expenses/create-with-receipt', {
       method: 'POST',
       body: form,
@@ -758,7 +733,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
 
   it('returns 400 when required fields are missing', async () => {
     const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
+    vi.mocked(createClient).mockResolvedValue(withReceiptCompany(client) as never)
     vi.mocked(createAdminClient).mockReturnValue(mockAdminClient() as never)
 
     const { POST } = await import('@/app/api/expenses/create-with-receipt/route')
@@ -783,7 +758,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
       null,
     )
     client.from.mockReturnValue(ch)
-    vi.mocked(createClient).mockResolvedValue(client as never)
+    vi.mocked(createClient).mockResolvedValue(withReceiptCompany(client) as never)
     vi.mocked(createAdminClient).mockReturnValue(mockAdminClient() as never)
     vi.mocked(findDuplicateExpense).mockReturnValue({
       isDuplicate: true,
@@ -796,6 +771,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
     form.append('date', '2026-01-01')
     form.append('supplier', 'Test')
     form.append('amount', '100')
+    form.append('currency', 'SEK')
     const req = makeRequest('http://localhost/api/expenses/create-with-receipt', {
       method: 'POST',
       body: form,
@@ -815,7 +791,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
       error: null,
     })
     client.from.mockReturnValueOnce(selectCh).mockReturnValueOnce(insertCh)
-    vi.mocked(createClient).mockResolvedValue(client as never)
+    vi.mocked(createClient).mockResolvedValue(withReceiptCompany(client) as never)
     vi.mocked(createAdminClient).mockReturnValue(mockAdminClient() as never)
     vi.mocked(findDuplicateExpense).mockReturnValue({
       isDuplicate: false,
@@ -828,6 +804,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
     form.append('date', '2026-01-01')
     form.append('supplier', 'Test')
     form.append('amount', '100')
+    form.append('currency', 'SEK')
     const req = makeRequest('http://localhost/api/expenses/create-with-receipt', {
       method: 'POST',
       body: form,
@@ -846,7 +823,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
       error: null,
     })
     client.from.mockReturnValue(insertCh)
-    vi.mocked(createClient).mockResolvedValue(client as never)
+    vi.mocked(createClient).mockResolvedValue(withReceiptCompany(client) as never)
     vi.mocked(createAdminClient).mockReturnValue(mockAdminClient() as never)
 
     const { POST } = await import('@/app/api/expenses/create-with-receipt/route')
@@ -854,6 +831,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
     form.append('date', '2026-01-01')
     form.append('supplier', 'Test')
     form.append('amount', '100')
+    form.append('currency', 'SEK')
     form.append('forceSave', 'true')
     const req = makeRequest('http://localhost/api/expenses/create-with-receipt', {
       method: 'POST',
@@ -869,7 +847,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
     const client = mockAuthClient()
     const selectCh = chainMock([], null)
     client.from.mockReturnValue(selectCh)
-    vi.mocked(createClient).mockResolvedValue(client as never)
+    vi.mocked(createClient).mockResolvedValue(withReceiptCompany(client) as never)
     vi.mocked(createAdminClient).mockReturnValue(mockAdminClient() as never)
     vi.mocked(findDuplicateExpense).mockReturnValue({
       isDuplicate: false,
@@ -883,6 +861,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
     form.append('date', '2026-01-01')
     form.append('supplier', 'Test')
     form.append('amount', '100')
+    form.append('currency', 'SEK')
     form.append('file', new File(['data'], 'receipt.jpg', { type: 'image/jpeg' }))
     const req = makeRequest('http://localhost/api/expenses/create-with-receipt', {
       method: 'POST',
@@ -901,7 +880,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
       error: { message: 'insert failed' },
     })
     client.from.mockReturnValueOnce(selectCh).mockReturnValueOnce(insertCh)
-    vi.mocked(createClient).mockResolvedValue(client as never)
+    vi.mocked(createClient).mockResolvedValue(withReceiptCompany(client) as never)
     vi.mocked(createAdminClient).mockReturnValue(mockAdminClient() as never)
     vi.mocked(findDuplicateExpense).mockReturnValue({
       isDuplicate: false,
@@ -914,6 +893,7 @@ describe('POST /api/expenses/create-with-receipt', () => {
     form.append('date', '2026-01-01')
     form.append('supplier', 'Test')
     form.append('amount', '100')
+    form.append('currency', 'SEK')
     const req = makeRequest('http://localhost/api/expenses/create-with-receipt', {
       method: 'POST',
       body: form,
@@ -1331,6 +1311,7 @@ describe('GET /api/expenses/export', () => {
 
     const admin = mockAdminClient()
     const adminCh = chainMock([], null)
+    client.from.mockReturnValue(adminCh)
     admin.from.mockReturnValue(adminCh)
     vi.mocked(createAdminClient).mockReturnValue(admin as never)
 
@@ -1368,6 +1349,7 @@ describe('GET /api/expenses/export', () => {
     ]
     const admin = mockAdminClient()
     const adminCh = chainMock(expenses, null)
+    client.from.mockReturnValue(adminCh)
     admin.from.mockReturnValue(adminCh)
     vi.mocked(createAdminClient).mockReturnValue(admin as never)
 
@@ -1408,6 +1390,7 @@ describe('GET /api/expenses/export', () => {
     ]
     const admin = mockAdminClient()
     const adminCh = chainMock(expenses, null)
+    client.from.mockReturnValue(adminCh)
     admin.from.mockReturnValue(adminCh)
     vi.mocked(createAdminClient).mockReturnValue(admin as never)
 
@@ -1445,6 +1428,7 @@ describe('GET /api/expenses/export', () => {
     ]
     const admin = mockAdminClient()
     const adminCh = chainMock(expenses, null)
+    client.from.mockReturnValue(adminCh)
     admin.from.mockReturnValue(adminCh)
     vi.mocked(createAdminClient).mockReturnValue(admin as never)
 
@@ -1454,6 +1438,9 @@ describe('GET /api/expenses/export', () => {
     expect(res.status).toBe(200)
     expect(res.headers.get('content-type')).toBe('application/zip')
     expect(res.headers.get('content-disposition')).toContain('.zip')
+    const { default: JSZip } = await import('jszip')
+    const archive = await JSZip.loadAsync(await res.arrayBuffer())
+    expect(Object.keys(archive.files).some(name => name.endsWith('.pdf'))).toBe(true)
   })
 
   it('returns pdf file on happy path', async () => {
@@ -1484,6 +1471,7 @@ describe('GET /api/expenses/export', () => {
     ]
     const admin = mockAdminClient()
     const adminCh = chainMock(expenses, null)
+    client.from.mockReturnValue(adminCh)
     admin.from.mockReturnValue(adminCh)
     vi.mocked(createAdminClient).mockReturnValue(admin as never)
 
@@ -1493,6 +1481,9 @@ describe('GET /api/expenses/export', () => {
     expect(res.status).toBe(200)
     expect(res.headers.get('content-type')).toBe('application/pdf')
     expect(res.headers.get('content-disposition')).toContain('.pdf')
+    const { PDFDocument } = await import('pdf-lib')
+    const document = await PDFDocument.load(await res.arrayBuffer())
+    expect(document.getPageCount()).toBeGreaterThan(0)
   })
 
   it('returns 500 on DB error', async () => {
@@ -1509,6 +1500,7 @@ describe('GET /api/expenses/export', () => {
 
     const admin = mockAdminClient()
     const adminCh = chainMock(null, { message: 'DB fail' })
+    client.from.mockReturnValue(adminCh)
     admin.from.mockReturnValue(adminCh)
     vi.mocked(createAdminClient).mockReturnValue(admin as never)
 

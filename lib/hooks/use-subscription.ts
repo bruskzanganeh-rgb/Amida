@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { readJsonSafe } from '@/lib/http'
+import { ACCOUNT_DATA_CHANGED } from '@/lib/account-data-events'
 
 type Subscription = {
   id: string
   plan: 'free' | 'pro' | 'team'
   status: string
+  stripe_price_id: string | null
   stripe_customer_id: string | null
   stripe_subscription_id: string | null
   current_period_end: string | null
@@ -47,9 +49,11 @@ export type TierConfig = {
 
 export function useSubscription() {
   const [subscription, setSubscription] = useState<Subscription | null>(null)
+  const [effectivePlan, setEffectivePlan] = useState<'free' | 'pro' | 'team'>('free')
   const [usage, setUsage] = useState<Usage | null>(null)
   const [tierConfig, setTierConfig] = useState<TierConfig | null>(null)
   const [storageQuota, setStorageQuota] = useState<StorageQuota | null>(null)
+  const [loadError, setLoadError] = useState(false)
   const [subLoaded, setSubLoaded] = useState(false)
   const [tierLoaded, setTierLoaded] = useState(false)
   const loading = !subLoaded || !tierLoaded
@@ -64,14 +68,15 @@ export function useSubscription() {
     async function loadTierConfig() {
       try {
         const res = await fetch('/api/config/tiers')
-        if (res.ok) {
-          const data = await readJsonSafe<TierConfig>(res)
-          if (!cancelled) {
-            if (data) setTierConfig(data)
-            setTierLoaded(true)
-          }
-        }
+        const data = await readJsonSafe<TierConfig>(res)
+        if (!res.ok || !data) throw new Error('Tier configuration unavailable')
+        if (!cancelled) setTierConfig(data)
       } catch {
+        if (!cancelled) {
+          setTierConfig(null)
+          setLoadError(true)
+        }
+      } finally {
         if (!cancelled) setTierLoaded(true)
       }
     }
@@ -90,19 +95,24 @@ export function useSubscription() {
 
     async function loadSubscription() {
       try {
-        const { data: sub } = await supabase.from('subscriptions').select('*').limit(1).single()
+        const response = await fetch('/api/subscription')
+        const result = await readJsonSafe<{ subscription: Subscription | null; plan: 'free' | 'pro' | 'team' }>(
+          response,
+        )
+        if (!response.ok || !result) throw new Error('Subscription unavailable')
         if (cancelled) return
 
-        setSubscription(sub)
+        setSubscription(result.subscription)
+        setEffectivePlan(result.plan)
 
         const now = new Date()
-        const { data: usageData } = await supabase
+        const { data: usageData, error: usageError } = await supabase
           .from('usage_tracking')
           .select('invoice_count, receipt_scan_count, email_send_count')
           .eq('year', now.getFullYear())
           .eq('month', now.getMonth() + 1)
-          .limit(1)
-          .single()
+          .maybeSingle()
+        if (usageError) throw new Error('Usage unavailable')
 
         if (!cancelled) {
           setUsage(usageData || { invoice_count: 0, receipt_scan_count: 0, email_send_count: 0 })
@@ -110,7 +120,9 @@ export function useSubscription() {
         }
       } catch {
         if (!cancelled) {
+          setLoadError(true)
           setSubscription(null)
+          setEffectivePlan('free')
           setUsage({ invoice_count: 0, receipt_scan_count: 0, email_send_count: 0 })
           setSubLoaded(true)
         }
@@ -126,7 +138,34 @@ export function useSubscription() {
     }
   }, [supabase, refreshKey])
 
-  const refresh = useCallback(() => setRefreshKey((k) => k + 1), [])
+  const refresh = useCallback(() => {
+    setSubLoaded(false)
+    setTierLoaded(false)
+    setLoadError(false)
+    setSubscription(null)
+    setEffectivePlan('free')
+    setUsage(null)
+    setStorageQuota(null)
+    setTierConfig(null)
+    setRefreshKey((k) => k + 1)
+  }, [])
+
+  useEffect(() => {
+    window.addEventListener(ACCOUNT_DATA_CHANGED, refresh)
+    return () => window.removeEventListener(ACCOUNT_DATA_CHANGED, refresh)
+  }, [refresh])
+
+  useEffect(() => {
+    let previousUser: string | null | undefined
+    const {
+      data: { subscription: listener },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      const nextUser = session?.user.id ?? null
+      if (previousUser !== undefined && nextUser !== previousUser) refresh()
+      previousUser = nextUser
+    })
+    return () => listener.unsubscribe()
+  }, [supabase, refresh])
 
   const syncWithStripe = useCallback(async () => {
     const now = Date.now()
@@ -142,8 +181,8 @@ export function useSubscription() {
     }
   }, [refresh])
 
-  const isPro = (subscription?.plan === 'pro' || subscription?.plan === 'team') && subscription?.status === 'active'
-  const isTeam = subscription?.plan === 'team' && subscription?.status === 'active'
+  const isPro = effectivePlan === 'pro' || effectivePlan === 'team'
+  const isTeam = effectivePlan === 'team'
 
   const plan = isTeam ? 'team' : isPro ? 'pro' : 'free'
 
@@ -159,10 +198,11 @@ export function useSubscription() {
   }
   const tier = tierConfig ? tierConfig[plan] : zeroTier
 
+  const ready = !loading && !loadError && !!tierConfig && !!usage
   const limits = {
-    invoices: tier.invoiceLimit === 0 ? Infinity : tier.invoiceLimit,
-    receiptScans: tier.receiptScanLimit === 0 ? Infinity : tier.receiptScanLimit,
-    emailSends: tier.emailSendLimit === 0 ? Infinity : tier.emailSendLimit,
+    invoices: !ready ? 0 : tier.invoiceLimit === 0 ? Infinity : tier.invoiceLimit,
+    receiptScans: !ready ? 0 : tier.receiptScanLimit === 0 ? Infinity : tier.receiptScanLimit,
+    emailSends: !ready ? 0 : tier.emailSendLimit === 0 ? Infinity : tier.emailSendLimit,
   }
 
   const canCreateInvoice = limits.invoices === Infinity || (usage?.invoice_count || 0) < limits.invoices
@@ -176,6 +216,7 @@ export function useSubscription() {
     subscription,
     usage,
     loading,
+    loadError,
     isPro,
     isTeam,
     plan,

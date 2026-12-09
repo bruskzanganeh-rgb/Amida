@@ -1,6 +1,7 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
+import { SetupRecovery } from '@/components/admin/setup-recovery'
 import { createClient } from '@/lib/supabase/client'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -230,11 +231,17 @@ export function OrganizationsTab({ users, setUsers, onReload }: Props) {
     }
   }
 
+  const creationPending = useRef(false)
+  const [recoveryRefresh, setRecoveryRefresh] = useState(0)
+
   async function handleAddUser() {
     if (!addForm.email) return
     if (addMode === 'create' && addForm.password.length < 6) return
 
+    if (creationPending.current) return
+    creationPending.current = true
     setAddSaving(true)
+    try {
     const res = await fetch('/api/admin/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -253,17 +260,28 @@ export function OrganizationsTab({ users, setUsers, onReload }: Props) {
       setAddForm({ email: '', password: '', company_name: '', full_name: '' })
       onReload()
     } else {
-      const data = await readJsonSafe<{ error?: string }>(res)
+      const data = await readJsonSafe<{ error?: string; setupIncomplete?: boolean }>(res)
       toast.error(data?.error || 'Failed')
+      if (data?.setupIncomplete) setAddDialogOpen(false)
     }
-    setAddSaving(false)
+    } catch {
+      toast.error(t('setupRecovery.uncertain'))
+      setAddDialogOpen(false)
+    } finally {
+      creationPending.current = false
+      setAddSaving(false)
+      setRecoveryRefresh(value => value + 1)
+    }
   }
 
   async function handleInviteMember() {
     if (!inviteForUserId || !inviteForm.email) return
     if (inviteMode === 'create' && inviteForm.password.length < 6) return
 
+    if (creationPending.current) return
+    creationPending.current = true
     setInviteSaving(true)
+    try {
     const res = await fetch(`/api/admin/users/${inviteForUserId}/invite-member`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -280,10 +298,18 @@ export function OrganizationsTab({ users, setUsers, onReload }: Props) {
       setInviteForm({ email: '', password: '' })
       onReload()
     } else {
-      const data = await readJsonSafe<{ error?: string }>(res)
+      const data = await readJsonSafe<{ error?: string; setupIncomplete?: boolean }>(res)
       toast.error(data?.error || 'Failed')
+      if (data?.setupIncomplete) setInviteForUserId(null)
     }
-    setInviteSaving(false)
+    } catch {
+      toast.error(t('setupRecovery.uncertain'))
+      setInviteForUserId(null)
+    } finally {
+      creationPending.current = false
+      setInviteSaving(false)
+      setRecoveryRefresh(value => value + 1)
+    }
   }
 
   async function handleImpersonate(userId: string) {
@@ -333,6 +359,7 @@ export function OrganizationsTab({ users, setUsers, onReload }: Props) {
 
   return (
     <div className="space-y-4">
+      <SetupRecovery refreshKey={recoveryRefresh} onRecovered={onReload} />
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle className="text-base">
@@ -462,10 +489,10 @@ export function OrganizationsTab({ users, setUsers, onReload }: Props) {
                           ) : (
                             <Badge variant="outline" className="text-[10px]">
                               {u.stripe_price_id === process.env.NEXT_PUBLIC_STRIPE_PRO_MONTHLY_PRICE_ID
-                                ? t('monthly') + ' — ' + t('perMonth')
+                                ? t('monthly')
                                 : u.stripe_price_id === process.env.NEXT_PUBLIC_STRIPE_PRO_YEARLY_PRICE_ID
-                                  ? t('yearly') + ' — ' + t('perYear')
-                                  : t('adminSet')}
+                                  ? t('yearly')
+                                  : '—'}
                             </Badge>
                           )}
                           {u.admin_override && u.stripe_customer_id && (

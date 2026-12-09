@@ -22,7 +22,7 @@ export async function POST(req: NextRequest) {
     } = await supabase.auth.getUser()
 
     const admin = createAdminClient()
-    await admin.from('client_errors').insert({
+    const { error } = await admin.from('client_errors').insert({
       user_id: user?.id || null,
       error_message: message.slice(0, 1000),
       error_stack: typeof stack === 'string' ? stack.slice(0, 5000) : null,
@@ -31,6 +31,7 @@ export async function POST(req: NextRequest) {
       user_agent: req.headers.get('user-agent')?.slice(0, 500) || null,
     })
 
+    if (error) return NextResponse.json({ error: 'Failed to record error' }, { status: 500 })
     return NextResponse.json({ ok: true })
   } catch {
     return NextResponse.json({ error: 'Failed' }, { status: 500 })

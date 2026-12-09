@@ -1,0 +1,23 @@
+BEGIN;
+INSERT INTO auth.users(id,email) VALUES('a1900000-0000-4000-8000-000000000001','apple-one@example.invalid'),('a1900000-0000-4000-8000-000000000002','apple-two@example.invalid');
+INSERT INTO subscriptions(user_id,plan,status) VALUES('a1900000-0000-4000-8000-000000000001','free','active'),('a1900000-0000-4000-8000-000000000002','free','active');
+SELECT set_config('request.jwt.claims','{"role":"service_role"}',true);
+DO $$ DECLARE a uuid:='a1900000-0000-4000-8000-000000000001'; b uuid:='a1900000-0000-4000-8000-000000000002'; r jsonb; BEGIN
+ BEGIN PERFORM restore_verified_apple_subscription(a,'190001',1000,'{"plan":"pro"}'); RAISE EXCEPTION 'Unbound purchase accepted'; EXCEPTION WHEN no_data_found THEN NULL; END;
+ IF (SELECT apple_transaction_id FROM subscriptions WHERE user_id=a) IS NOT NULL THEN RAISE EXCEPTION 'Unbound identity mutated'; END IF;
+ UPDATE subscriptions SET apple_transaction_id='190001',payment_provider='apple' WHERE user_id=a;
+ r:=restore_verified_apple_subscription(a,'190001',1000,'{"plan":"pro","status":"active"}');
+ IF r->>'applied'<>'true' OR (SELECT plan FROM subscriptions WHERE user_id=a)<>'pro' THEN RAISE EXCEPTION 'Linked restore failed'; END IF;
+ BEGIN PERFORM restore_verified_apple_subscription(b,'190001',2000,'{"plan":"team"}'); RAISE EXCEPTION 'Other account accepted'; EXCEPTION WHEN no_data_found THEN NULL; END;
+ BEGIN PERFORM restore_verified_apple_subscription(a,'190002',2000,'{"plan":"team"}'); RAISE EXCEPTION 'Different purchase accepted'; EXCEPTION WHEN no_data_found THEN NULL; END;
+ r:=restore_verified_apple_subscription(a,'190001',999,'{"plan":"free"}');
+ IF r->>'stale'<>'true' OR (SELECT plan FROM subscriptions WHERE user_id=a)<>'pro' THEN RAISE EXCEPTION 'Older event changed plan'; END IF;
+ UPDATE subscriptions SET apple_transaction_id='190001' WHERE user_id=b;
+ BEGIN PERFORM restore_verified_apple_subscription(a,'190001',2000,'{"plan":"team"}'); RAISE EXCEPTION 'Ambiguous historical binding accepted'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ UPDATE subscriptions SET apple_transaction_id=NULL WHERE user_id=b;
+ UPDATE subscriptions SET stripe_subscription_id='sub_test' WHERE user_id=a;
+ BEGIN PERFORM restore_verified_apple_subscription(a,'190001',2000,'{"plan":"team"}'); RAISE EXCEPTION 'Stripe overwritten'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ PERFORM set_config('request.jwt.claims','{"role":"authenticated"}',true);
+ BEGIN PERFORM restore_verified_apple_subscription(a,'190001',3000,'{"plan":"team"}'); RAISE EXCEPTION 'Browser restored plan'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+END $$;
+ROLLBACK;

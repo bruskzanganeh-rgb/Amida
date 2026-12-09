@@ -33,7 +33,13 @@ export async function GET(
       return NextResponse.json({ error: 'No sent PDF exists' }, { status: 404 })
     }
 
-    // pdf_url lagras som ren storage-sökväg, t.ex. "invoices/{id}/sent.pdf"
+    const prefix = `invoices/${id}/`
+    const filename = invoice.pdf_url.startsWith(prefix) ? invoice.pdf_url.slice(prefix.length) : ''
+    const isDispatch = /^dispatch-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.pdf$/i.test(filename)
+    if (filename !== 'sent.pdf' && !isDispatch) {
+      return NextResponse.json({ error: 'Sent PDF reference unavailable' }, { status: 404 })
+    }
+
     const { data: signedData, error: signError } = await serviceSupabase.storage
       .from('expenses')
       .createSignedUrl(invoice.pdf_url, 3600)

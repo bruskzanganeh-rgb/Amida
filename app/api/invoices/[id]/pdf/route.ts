@@ -1,3 +1,4 @@
+import { getEffectiveSubscription } from '@/lib/effective-subscription'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { generateInvoicePdf } from '@/lib/pdf/generator'
@@ -72,11 +73,14 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     }
 
     // Fetch invoice lines if they exist
-    const { data: lines } = await supabase
+    const { data: lines, error: linesError } = await supabase
       .from('invoice_lines')
       .select('description, amount, vat_rate')
       .eq('invoice_id', id)
       .order('sort_order')
+    if (linesError || !Array.isArray(lines)) {
+      return NextResponse.json({ error: 'Invoice lines could not be loaded. Please try again.' }, { status: 503 })
+    }
 
     // Generate PDF
     const clientData = invoice.client as unknown as {
@@ -92,13 +96,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     let showBranding = true
     let sponsor = null
 
-    const { data: subscription } = await supabase
-      .from('subscriptions')
-      .select('plan, status')
-      .eq('user_id', user.id)
-      .single()
+    const { plan: effectivePlan } = await getEffectiveSubscription(user.id)
 
-    const isPro = (subscription?.plan === 'pro' || subscription?.plan === 'team') && subscription?.status === 'active'
+    const isPro = effectivePlan === 'pro' || effectivePlan === 'team'
     showBranding = !isPro
 
     // Find sponsor if free user
@@ -170,7 +170,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       },
       client: clientData,
       company,
-      lines: lines || undefined,
+      lines,
       currency: invoice.currency || 'SEK',
       showBranding,
       sponsor,

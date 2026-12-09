@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { getAdminClient } from './helpers'
 
-const BASE_URL = 'http://localhost:3000'
+import {BASE_URL} from './local-config'
 
 describe('GET /api/config/tiers', () => {
   it('returns 200 with valid JSON', async () => {

@@ -902,7 +902,7 @@ describe('download', () => {
   let downloadFile: typeof import('@/lib/download').downloadFile
 
   let mockClick: ReturnType<typeof vi.fn>
-  let mockAnchor: { href: string; download: string; click: ReturnType<typeof vi.fn> }
+  let mockAnchor: { href: string; download: string; click: ReturnType<typeof vi.fn>; remove: () => void }
   let mockAppendChild: ReturnType<typeof vi.fn>
   let mockRemoveChild: ReturnType<typeof vi.fn>
   let mockCreateElement: ReturnType<typeof vi.fn>
@@ -918,7 +918,7 @@ describe('download', () => {
     downloadFile = mod.downloadFile
 
     mockClick = vi.fn()
-    mockAnchor = { href: '', download: '', click: mockClick }
+    mockAnchor = { href: '', download: '', click: mockClick, remove: () => mockRemoveChild(mockAnchor) }
 
     mockAppendChild = vi.fn()
     mockRemoveChild = vi.fn()
@@ -955,6 +955,7 @@ describe('download', () => {
 
     // Mock fetch
     global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
       blob: vi.fn().mockResolvedValue(new Blob(['file content'])),
     }) as never
   })
@@ -965,6 +966,19 @@ describe('download', () => {
     Object.defineProperty(global, 'document', { value: originalDocument, writable: true, configurable: true })
     global.fetch = originalFetch
     vi.restoreAllMocks()
+  })
+
+  it.each([403, 404, 500])('does not save an HTTP %s error as a file', async status => {
+    vi.mocked(global.fetch).mockResolvedValue(new Response('error', { status }))
+    await expect(downloadFile('https://example.com/file.pdf', 'report.pdf')).rejects.toThrow('Could not download')
+    expect(mockClick).not.toHaveBeenCalled()
+    expect(URL.createObjectURL).not.toHaveBeenCalled()
+  })
+
+  it('does not save an empty response as a file', async () => {
+    vi.mocked(global.fetch).mockResolvedValue({ ok: true, blob: async () => new Blob([]) } as Response)
+    await expect(downloadFile('https://example.com/file.pdf', 'report.pdf')).rejects.toThrow('empty')
+    expect(mockClick).not.toHaveBeenCalled()
   })
 
   it('fetches the URL', async () => {
@@ -1181,8 +1195,8 @@ describe('subscription-utils (supplemental)', () => {
       expect(isPro('', 'active')).toBe(false)
     })
 
-    it('returns false for pro+trialing status', () => {
-      expect(isPro('pro', 'trialing')).toBe(false)
+    it('preserves Pro access during an active trial', () => {
+      expect(isPro('pro', 'trialing')).toBe(true)
     })
   })
 

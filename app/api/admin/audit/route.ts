@@ -10,6 +10,7 @@ export async function GET(request: NextRequest) {
   const tableName = request.nextUrl.searchParams.get('table_name')
   const action = request.nextUrl.searchParams.get('action')
   const from = request.nextUrl.searchParams.get('from')
+  const before = request.nextUrl.searchParams.get('before')
   const to = request.nextUrl.searchParams.get('to')
   const page = parseInt(request.nextUrl.searchParams.get('page') || '1')
   const limit = Math.min(parseInt(request.nextUrl.searchParams.get('limit') || '50'), 100)
@@ -25,6 +26,7 @@ export async function GET(request: NextRequest) {
   if (tableName) query = query.eq('table_name', tableName)
   if (action) query = query.eq('action', action)
   if (from) query = query.gte('created_at', from)
+  if (before) query = query.lt('created_at', before)
   if (to) query = query.lte('created_at', to)
 
   const { data, count, error } = await query

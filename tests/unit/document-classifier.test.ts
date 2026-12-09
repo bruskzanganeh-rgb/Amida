@@ -507,6 +507,22 @@ describe('parseAIResponse — expense preprocessing', () => {
     expect(data.total).toBe(89.6)
   })
 
+  it('does not silently replace a refund total with zero when tax details are absent', async () => {
+    mockCreate.mockResolvedValueOnce(makeMockMessage(makeExpenseResponse({data: {
+      ...makeExpenseResponse().data, subtotal: null, vatAmount: null, total: -125,
+    }})))
+    await expect(classifyImageDocument('base64data', 'image/jpeg', 'refund.jpg'))
+      .rejects.toThrow('credit or refund')
+  })
+
+  it('preserves explicit zero tax instead of recalculating it from the nominal rate', async () => {
+    mockCreate.mockResolvedValueOnce(makeMockMessage(makeExpenseResponse({data: {
+      ...makeExpenseResponse().data, subtotal: 100, vatAmount: 0, vatRate: 25, total: 100,
+    }})))
+    const result = await classifyImageDocument('base64data', 'image/jpeg', 'receipt.jpg')
+    expect(result.data).toMatchObject({subtotal:100,vatAmount:0,total:100})
+  })
+
   it('sets zeros when total is 0 and subtotal/vatAmount are missing', async () => {
     const response = makeExpenseResponse({
       data: {
@@ -737,6 +753,15 @@ describe('parseAIResponse — invoice preprocessing', () => {
     const result = await classifyImageDocument('base64data', 'image/jpeg', 'faktura.jpg')
     const data = result.data as InvoiceData
     expect(data.clientName).toBe('Okänd kund')
+  })
+
+  it.each([0, '0'])('preserves explicit zero invoice VAT (%s)', async (vatRate) => {
+    const response = makeInvoiceResponse({ data: {
+      ...makeInvoiceResponse().data, subtotal: 100, vatAmount: 0, vatRate, total: 100,
+    } })
+    mockCreate.mockResolvedValueOnce(makeMockMessage(response))
+    const result = await classifyImageDocument('base64data', 'image/jpeg', 'faktura.jpg')
+    expect(result.data).toMatchObject({ subtotal: 100, vatAmount: 0, vatRate: 0, total: 100 })
   })
 
   it('defaults numeric fields to 0 when null', async () => {

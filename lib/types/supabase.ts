@@ -8,6 +8,12 @@ export type Database = {
   }
   public: {
     Tables: {
+      business_owner_offers: {
+        Row: { restart_attempt: string; restart_price: string | null; id: string; company_id: string; owner_id: string; successor_id: string; source_subscription: string; price_id: string; renewal_at: string; accepted_at: string | null; payment_confirmed_at: string | null; prepared_subscription: string | null; setup_intent_id: string | null; payment_customer_id: string | null; payment_method_id: string | null }
+        Insert: { company_id: string; owner_id: string; successor_id: string; source_subscription: string; price_id: string; renewal_at: string; id?: string; accepted_at?: string | null; payment_confirmed_at?: string | null; prepared_subscription?: string | null; setup_intent_id?: string | null; payment_customer_id?: string | null; payment_method_id?: string | null }
+        Update: { restart_attempt?: string; restart_price?: string | null; accepted_at?: string | null; payment_confirmed_at?: string | null; prepared_subscription?: string | null; setup_intent_id?: string | null; payment_customer_id?: string | null; payment_method_id?: string | null }
+        Relationships: []
+      }
       activity_events: {
         Row: {
           created_at: string | null
@@ -208,6 +214,7 @@ export type Database = {
       }
       clients: {
         Row: {
+          archived_at: string | null
           address: string | null
           client_code: string | null
           company_id: string | null
@@ -226,6 +233,7 @@ export type Database = {
           vat_number: string | null
         }
         Insert: {
+          archived_at?: string | null
           address?: string | null
           client_code?: string | null
           company_id?: string | null
@@ -244,6 +252,7 @@ export type Database = {
           vat_number?: string | null
         }
         Update: {
+          archived_at?: string | null
           address?: string | null
           client_code?: string | null
           company_id?: string | null
@@ -366,6 +375,7 @@ export type Database = {
       }
       company_documents: {
         Row: {
+          import_fingerprint: string | null
           category: string
           company_id: string
           description: string | null
@@ -379,6 +389,7 @@ export type Database = {
           user_id: string | null
         }
         Insert: {
+          import_fingerprint?: string | null
           category?: string
           company_id?: string
           description?: string | null
@@ -392,6 +403,7 @@ export type Database = {
           user_id?: string | null
         }
         Update: {
+          import_fingerprint?: string | null
           category?: string
           company_id?: string
           description?: string | null
@@ -675,6 +687,7 @@ export type Database = {
       }
       expenses: {
         Row: {
+          import_fingerprint: string | null
           amount: number
           amount_base: number | null
           attachment_url: string | null
@@ -687,6 +700,7 @@ export type Database = {
           file_url: string | null
           gig_id: string | null
           id: string
+          reimbursement_payer_name: string | null
           is_private: boolean
           notes: string | null
           sent_to_accountant_at: string | null
@@ -698,6 +712,7 @@ export type Database = {
           vat_rate: number | null
         }
         Insert: {
+          import_fingerprint?: string | null
           amount: number
           amount_base?: number | null
           attachment_url?: string | null
@@ -710,6 +725,7 @@ export type Database = {
           file_url?: string | null
           gig_id?: string | null
           id?: string
+          reimbursement_payer_name?: string | null
           is_private?: boolean
           notes?: string | null
           sent_to_accountant_at?: string | null
@@ -721,6 +737,7 @@ export type Database = {
           vat_rate?: number | null
         }
         Update: {
+          import_fingerprint?: string | null
           amount?: number
           amount_base?: number | null
           attachment_url?: string | null
@@ -733,6 +750,7 @@ export type Database = {
           file_url?: string | null
           gig_id?: string | null
           id?: string
+          reimbursement_payer_name?: string | null
           is_private?: boolean
           notes?: string | null
           sent_to_accountant_at?: string | null
@@ -1285,6 +1303,9 @@ export type Database = {
       }
       invoices: {
         Row: {
+          import_fingerprint: string | null
+          content_revision: number
+          totals_overridden: boolean
           client_id: string
           company_id: string | null
           created_at: string | null
@@ -1315,6 +1336,9 @@ export type Database = {
           vat_rate: number
         }
         Insert: {
+          import_fingerprint?: string | null
+          content_revision?: number
+          totals_overridden?: boolean
           client_id: string
           company_id?: string | null
           created_at?: string | null
@@ -1345,6 +1369,9 @@ export type Database = {
           vat_rate: number
         }
         Update: {
+          import_fingerprint?: string | null
+          content_revision?: number
+          totals_overridden?: boolean
           client_id?: string
           company_id?: string | null
           created_at?: string | null
@@ -1846,6 +1873,116 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      complete_paid_owner_restart: { Args: { p_offer: string; p_attempt: string; p_previous: string; p_contract: string; p_customer: string; p_price: string; p_start: string; p_end: string }; Returns: boolean }
+      complete_renewed_business_handover: { Args: { p_offer: string; p_contract: string; p_confirmed_intent: string; p_start: string; p_end: string }; Returns: boolean }
+      commit_business_handover: { Args: { p_offer: string; p_contract: string; p_confirmed_intent: string; p_finish: boolean }; Returns: boolean }
+      nominate_business_owner: { Args: { p_company: string; p_successor: string }; Returns: string }
+      respond_business_owner_offer: { Args: { p_offer: string; p_accept: boolean }; Returns: undefined }
+      refresh_stripe_checkout_preparation: { Args: { p_user_id: string; p_attempt_id: string }; Returns: boolean }
+      claim_subscription_purchase: { Args: { p_user_id: string; p_attempt_id: string; p_provider: string; p_prepare: boolean }; Returns: boolean }
+      activate_subscription_purchase: { Args: { p_user_id: string; p_attempt_id: string; p_provider: string }; Returns: boolean }
+      legacy_original_digest: { Args: { p_invoice: string; p_path: string }; Returns: string | null }
+      verified_legacy_original: { Args: { p_invoice: string; p_path: string }; Returns: boolean }
+      may_read_api_gig_file: { Args: { p_user: string; p_gig: string; p_attachment: string; p_path: string }; Returns: boolean }
+      authorize_api_gig_file: { Args: { p_user: string; p_gig: string; p_attachment?: string; p_path?: string }; Returns: boolean }
+      authorize_import_identity: { Args: { p_id: string; p_fingerprint: string; p_user: string; p_company: string; p_table: string }; Returns: undefined }
+      reserve_standard_team_capacity: { Args: { p_owner: string; p_contract: string; p_max_price: string }; Returns: boolean }
+      reserve_subscription_purchase: { Args: { p_user_id: string; p_attempt_id: string; p_provider: string }; Returns: boolean }
+      release_subscription_purchase: { Args: { p_user_id: string; p_attempt_id: string; p_provider: string }; Returns: boolean }
+      restore_verified_apple_subscription: {
+        Args: { p_user_id: string; p_original_id: string; p_signed_at: number; p_patch: Json }
+        Returns: Json
+      }
+      apply_verified_apple_subscription: {
+        Args: { p_user_id: string; p_original_id: string; p_signed_at: number; p_patch: Json }
+        Returns: Json
+      }
+      account_deletion_billing: { Args: { p_user_id: string; p_token: string }; Returns: Json }
+      acknowledge_apple_account_deletion: { Args: { p_user_id: string; p_token: string; p_confirmed: boolean }; Returns: Json }
+      issue_account_deletion_receipt: { Args: { p_user_id: string; p_token_hash: string }; Returns: boolean }
+      check_account_deletion_receipt: { Args: { p_token_hash: string }; Returns: Json }
+      claim_account_deletion: { Args: { p_user_id: string }; Returns: Json }
+      freeze_account_deletion: { Args: { p_user_id: string; p_token: string }; Returns: Json }
+      account_deletion_files: { Args: { p_user_id: string; p_token: string; p_files?: Json }; Returns: Json }
+      purge_account_deletion_data: { Args: { p_user_id: string; p_token: string }; Returns: boolean }
+      advance_account_deletion: { Args: { p_user_id: string; p_token: string; p_expected_step: number }; Returns: Json }
+
+      admin_invoice_mail_dispatch: { Args: {p_actor:string;p_id:string}; Returns:Json }
+      admin_confirm_invoice_mail: { Args: {p_actor:string;p_id:string;p_provider_id:string;p_input_hash:string;p_evidence_hash:string}; Returns:boolean }
+      find_invoice_mail_dispatch: { Args: {p_id:string;p_user_id:string;p_invoice_id:string;p_kind:string}; Returns:Json }
+      complete_invoice_mail_archive: { Args: {p_id:string;p_user_id:string}; Returns:boolean }
+      prepare_invoice_mail_dispatch: { Args: {p_id:string;p_user_id:string;p_invoice_id:string;p_kind:string;p_input_hash:string;p_payload:Json}; Returns:Json }
+      claim_invoice_mail_with_archive: { Args: {p_id:string;p_user_id:string;p_limit:number;p_storage_limit:number}; Returns:Json }
+      claim_invoice_mail_dispatch: { Args: {p_id:string;p_user_id:string;p_limit:number}; Returns:Json }
+      accept_invoice_mail_dispatch: { Args: {p_id:string;p_user_id:string;p_provider_message_id:string}; Returns:boolean }
+      reconcile_invoice_mail_dispatch: { Args: {p_id:string;p_user_id:string}; Returns:Json }
+      record_accepted_reminder: { Args: {p_user_id:string;p_invoice_id:string;p_provider_message_id:string;p_sent_to:string;p_subject:string;p_message:string|null}; Returns:{id:string;reminder_number:number;replayed:boolean} }
+      pending_abandoned_receipt_cleanup: { Args: {p_user_id:string}; Returns:Json }
+      begin_abandoned_receipt_cleanup: { Args: {p_user_id:string;p_operation_id:string}; Returns:string|null }
+      finish_abandoned_receipt_cleanup: { Args: {p_user_id:string;p_operation_id:string}; Returns:boolean }
+      confirm_external_receipt_upload: { Args: {p_user_id:string;p_operation_id:string}; Returns:boolean }
+      pending_abandoned_document_cleanup: { Args: {p_user_id:string}; Returns:Json }
+      begin_abandoned_document_cleanup: { Args: {p_user_id:string;p_operation_id:string}; Returns:string | null }
+      finish_abandoned_document_cleanup: { Args: {p_user_id:string;p_operation_id:string}; Returns:boolean }
+      import_invoice_with_client: { Args: {p_invoice:Json;p_new_client_name:string | null}; Returns:{id:string;client_id:string} }
+      allocate_import_invoice_number: { Args: {p_company_id:string;p_requested:number | null}; Returns:number }
+      confirm_external_document_upload: { Args: {p_user_id:string;p_operation_id:string}; Returns:boolean }
+      reconcile_stored_document_operations: { Args: {p_user_id:string}; Returns:number }
+      reserve_operation_storage: { Args: {p_user_id:string;p_operation_id:string;p_bytes:number;p_limit:number}; Returns:boolean }
+      storage_usage_bytes: { Args: {p_user_id:string}; Returns:number }
+      increment_server_usage: { Args: {p_user_id:string;p_type:string;p_limit?:number}; Returns:boolean }
+      pending_receipt_retirements: { Args: {p_user_id:string;p_exclude_url?:string|null}; Returns:Json }
+      begin_receipt_file_retirement: { Args: {p_path:string}; Returns:boolean }
+      finish_receipt_file_retirement: { Args: {p_path:string}; Returns:boolean }
+      receipt_file_references: { Args: Record<PropertyKey, never>; Returns: Json }
+      confirm_saved_receipt_operation: {
+        Args: { p_user_id: string; p_expense_id: string; p_path: string; p_url: string }
+        Returns: boolean
+      }
+      record_account_external_file: {
+        Args: { p_user_id: string; p_operation_id: string; p_company_id: string; p_bucket: string; p_path: string }
+        Returns: boolean
+      }
+      begin_account_external_operation: {
+        Args: { p_user_id: string; p_kind: string }
+        Returns: string
+      }
+      finish_account_external_operation: {
+        Args: { p_user_id: string; p_operation_id: string; p_confirmed: boolean }
+        Returns: boolean
+      }
+      account_deletion_file_references: {
+        Args: { p_user_id: string; p_token: string }
+        Returns: Json
+      }
+      reject_admin_setup_request: {
+        Args: { p_request_id: string; p_admin_id: string; p_code: string }
+        Returns: boolean
+      }
+      register_admin_setup_request: {
+        Args: { p_request_id: string; p_admin_id: string; p_email: string; p_company_name: string; p_owner_user_id: string | null; p_mode: string }
+        Returns: boolean
+      }
+      admin_setup_recovery: {
+        Args: { p_admin_id: string }
+        Returns: { request_id: string; user_id: string | null; email: string; company_name: string; owner_user_id: string | null; mode: string; created_at: string }[]
+      }
+      complete_admin_user_setup: {
+        Args: { p_admin_id: string; p_user_id: string; p_email: string; p_company_name: string; p_owner_user_id?: string | null }
+        Returns: boolean
+      }
+      complete_member_setup: {
+        Args: { p_user_id: string; p_payload: Json }
+        Returns: Json
+      }
+      complete_onboarding: {
+        Args: { p_user_id: string; p_payload: Json }
+        Returns: Json
+      }
+      accept_company_invitation: {
+        Args: { invitation_token: string }
+        Returns: Json
+      }
       admin_set_user_tier: {
         Args: {
           admin_uid: string
@@ -1891,6 +2028,38 @@ export type Database = {
           p_user_id: string
           p_vat_number?: string
         }
+        Returns: string
+      }
+      update_api_gig_with_dates: {
+        Args: { p_user_id: string; p_id: string; p_gig: Json; p_dates?: string[] }
+        Returns: Json
+      }
+      create_api_gig_with_dates: {
+        Args: { p_user_id: string; p_gig: Json; p_dates: string[] }
+        Returns: Json
+      }
+      reorder_positions: {
+        Args: { p_ids: string[] }
+        Returns: number
+      }
+      mark_invoice_paid: {
+        Args: { p_invoice_id: string; p_paid_date: string }
+        Returns: string
+      }
+      edit_invoice_with_lines: {
+        Args: { p_id: string; p_revision: number; p_invoice: Json; p_lines: Json; p_override_totals: boolean }
+        Returns: Json
+      }
+      delete_invoice_with_links: {
+        Args: { p_invoice_id: string }
+        Returns: string
+      }
+      create_invoice_with_lines: {
+        Args: { p_invoice: Json; p_lines: Json; p_gig_ids: string[]; p_request_id: string }
+        Returns: string
+      }
+      save_gig_with_dates: {
+        Args: { p_id: string | null; p_gig: Json; p_dates: Json }
         Returns: string
       }
       create_gig: {

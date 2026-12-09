@@ -1,6 +1,10 @@
 'use client'
 
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
+import { useNavigationGuard } from 'nextjs-nav-guard'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { categoryLabel, categoryLabelStatic } from '@/lib/expenses/categories'
+import { selectableClients } from '@/lib/clients/selectable'
 import { useTranslations } from 'next-intl'
 import { createClient } from '@/lib/supabase/client'
 import { parseLocalDate, formatYMD, localToday } from '@/lib/dates'
@@ -15,11 +19,16 @@ import * as VisuallyHidden from '@radix-ui/react-visually-hidden'
 import { Badge } from '@/components/ui/badge'
 import { Loader2, Plus, Trash2, Receipt } from 'lucide-react'
 import { toast } from 'sonner'
+import { readPendingInvoice, writePendingInvoice, clearPendingInvoice, type InvoiceSaveAttempt } from '@/lib/invoices/pending-save'
 import { InvoicePreview } from './invoice-preview'
 import { useSubscription } from '@/lib/hooks/use-subscription'
 import { UpgradePrompt } from '@/components/ui/upgrade-prompt'
 import { useFormatLocale } from '@/lib/hooks/use-format-locale'
 import { getRate, formatCurrency, SUPPORTED_CURRENCIES, type SupportedCurrency } from '@/lib/currency/exchange'
+import { convertInvoiceLines } from '@/lib/invoices/convert-lines'
+import { reconcileGigLines } from '@/lib/invoices/reconcile-gig-lines'
+import { invoiceExpenseAmount } from '@/lib/invoices/expense-amount'
+import { currencyTotals } from '@/lib/currency/totals'
 import { shouldReverseCharge } from '@/lib/country-config'
 import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
 
@@ -27,7 +36,8 @@ type GigExpense = {
   id: string
   supplier: string
   amount: number
-  amount_base: number
+  amount_base: number | null
+  currency?: string | null
   category: string | null
   notes: string | null
 }
@@ -62,6 +72,7 @@ type CreateInvoiceDialogProps = {
 }
 
 type Client = {
+  archived_at: string | null
   id: string
   name: string
   org_number: string | null
@@ -100,6 +111,7 @@ type InvoiceLine = {
   description: string
   amount: string
   gig_type_id: string
+  sourceGigId?: string
   expenseId?: string // Track which expense this line came from
 }
 
@@ -120,15 +132,13 @@ export function CreateInvoiceDialog({
   const tc = useTranslations('common')
   const tg = useTranslations('gig')
   const te = useTranslations('expense')
-  const tToast = useTranslations('toast')
-  const { canCreateInvoice, limits, usage, hasHadSubscription } = useSubscription()
+  const { canCreateInvoice, limits, usage, hasHadSubscription, loading: planLoading, loadError, refresh } = useSubscription()
   const formatLocale = useFormatLocale()
   const [loading, setLoading] = useState(false)
   const [clients, setClients] = useState<Client[]>([])
   const [, setCompletedGigs] = useState<Gig[]>([])
   const [gigTypes, setGigTypes] = useState<GigType[]>([])
   const [companySettings, setCompanySettings] = useState<CompanySettings | null>(null)
-  const [companyId, setCompanyId] = useState<string | null>(null)
   const [nextInvoiceNumber, setNextInvoiceNumber] = useState<number>(46)
   const [formData, setFormData] = useState({
     client_id: '',
@@ -140,10 +150,81 @@ export function CreateInvoiceDialog({
   const [lines, setLines] = useState<InvoiceLine[]>([{ description: '', amount: '', gig_type_id: '' }])
   const [selectedGigIds, setSelectedGigIds] = useState<Set<string>>(new Set())
   const [clientGigs, setClientGigs] = useState<InitialGig[]>([])
+  const [initialSourcesActive, setInitialSourcesActive] = useState(true)
+  const clientGigRequest = useRef(0)
+  const invalidateClientGigs = useCallback(() => { clientGigRequest.current++ }, [])
+  const [clientGigsError, setClientGigsError] = useState(false)
+  const [clientGigsLoading, setClientGigsLoading] = useState(false)
   const [currencyOverride, setCurrencyOverride] = useState<string | null>(null)
-  const initializedRef = useRef(false)
-
   const supabase = createClient()
+  const initializedRef = useRef(false)
+  const saveAttempt = useRef<InvoiceSaveAttempt | null>(null)
+  const [pendingSave, setPendingSave] = useState(false)
+  const [dirty, setDirty] = useState(false)
+  const [discardOpen, setDiscardOpen] = useState(false)
+  const [pendingClient, setPendingClient] = useState<string | null>(null)
+  const [convertingReceipt, setConvertingReceipt] = useState(false)
+  const [initializationError, setInitializationError] = useState(false)
+  const [initializationAttempt, setInitializationAttempt] = useState(0)
+  const attemptOwner = useRef<string | null>(null)
+  const [checkingAttempt, setCheckingAttempt] = useState(true)
+  const [recoveredAttempt, setRecoveredAttempt] = useState<InvoiceSaveAttempt | null>(null)
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    setCheckingAttempt(true)
+    void supabase.auth.getUser().then(({data,error}) => {
+      if (cancelled) return
+      if (error || !data.user) throw new Error('Authentication unavailable')
+      const restored = readPendingInvoice(sessionStorage, data.user.id)
+      attemptOwner.current = data.user.id
+      saveAttempt.current = restored
+      setRecoveredAttempt(restored)
+      setPendingSave(!!restored)
+      setCheckingAttempt(false)
+    }).catch(() => { if (!cancelled) toast.error(t('pendingSaveUnavailable')) })
+    return () => { cancelled = true }
+  }, [open, supabase, t])
+  const operationPending = pendingSave || loading || convertingReceipt
+  const navigationGuard = useNavigationGuard({ enabled: open && (dirty || operationPending) })
+
+  function resetDraft() {
+    clientGigRequest.current++
+    setClientGigsLoading(false)
+    setClientGigsError(false)
+    setDirty(false)
+    setDiscardOpen(false)
+    setPendingClient(null)
+    setFormData({ client_id: '', invoice_date: localToday(), payment_terms: '30', reference_person: '', notes: '' })
+    setLines([{ description: '', amount: '', gig_type_id: '' }])
+    setSelectedGigIds(new Set())
+    setClientGigs([])
+    setCurrencyOverride(null)
+  }
+  function requestClose(next: boolean) {
+    if (next) { onOpenChange(true); return }
+    if (operationPending) return
+    if (dirty) { setDiscardOpen(true); return }
+    resetDraft()
+    onOpenChange(false)
+  }
+  function applyClient(value: string) {
+    const client = clients.find(c => c.id === value)
+    setDirty(true)
+    setFormData(previous => ({ ...previous, client_id: value,
+      payment_terms: client?.payment_terms?.toString() || '30', reference_person: client?.reference_person || '' }))
+    setInitialSourcesActive(false)
+    setSelectedGigIds(new Set())
+    setLines([{ description: '', amount: '', gig_type_id: '' }])
+    void loadClientGigs(value)
+    setPendingClient(null)
+  }
+  function requestClient(value: string) {
+    if (value === formData.client_id || operationPending) return
+    const hasContent = lines.some(line => line.description.trim() || line.amount.trim() || line.gig_type_id) || !!formData.reference_person
+    if (hasContent) { setPendingClient(value); return }
+    applyClient(value)
+  }
 
   // Calculate due date
   const dueDate = useMemo(() => {
@@ -171,13 +252,18 @@ export function CreateInvoiceDialog({
   }, [clientGigs, selectedGigIds, companyCurrency])
 
   const effectiveCurrency = (currencyOverride || invoiceCurrency) as SupportedCurrency
-  const currencyLabel = effectiveCurrency === 'SEK' ? 'kr' : effectiveCurrency
 
   // Auto-detect reverse charge
   const isReverseCharge = useMemo(() => {
     if (!selectedClient?.country_code || !companySettings?.country_code) return false
     return shouldReverseCharge(companySettings.country_code, selectedClient.country_code)
   }, [selectedClient, companySettings])
+
+  const hasMissingLineType = lines.some((line) => !gigTypes.some((type) => type.id === line.gig_type_id))
+
+  useEffect(() => {
+    if (!open || !hasMissingLineType) toast.dismiss('invoice-line-type-required')
+  }, [open, hasMissingLineType])
 
   // Calculate totals for preview
   const { previewLines, subtotal, vatAmount, total, primaryVatRate } = useMemo(() => {
@@ -205,13 +291,19 @@ export function CreateInvoiceDialog({
 
   useEffect(() => {
     if (open) {
+      setInitialSourcesActive(true)
+      setDirty(false)
+      setDiscardOpen(false)
+      setPendingClient(null)
       initializedRef.current = false
+      setInitializationError(false)
+      setConvertingReceipt(false)
 
       async function loadClients() {
         const { data } = await supabase
           .from('clients')
           .select(
-            'id, name, org_number, address, payment_terms, reference_person, invoice_language, country_code, vat_number',
+            'id, name, org_number, address, payment_terms, reference_person, invoice_language, country_code, vat_number, archived_at',
           )
           .order('name')
         setClients(data || [])
@@ -243,7 +335,6 @@ export function CreateInvoiceDialog({
       async function loadCompanySettings() {
         const { data: membership } = await supabase.from('company_members').select('company_id').limit(1).single()
         if (membership) {
-          setCompanyId(membership.company_id)
           const { data } = await supabase
             .from('companies')
             .select(
@@ -273,11 +364,30 @@ export function CreateInvoiceDialog({
       loadNextInvoiceNumber()
       loadCompanySettings()
     }
-  }, [open, supabase])
+    return invalidateClientGigs
+  }, [open, supabase, invalidateClientGigs])
+
+  // Receipts linked to a gig become their own invoice line (amount incl. VAT, on the Expenses type)
+  const expenseLine = useCallback(
+    async (expense: GigExpense, targetCurrency: string = effectiveCurrency): Promise<InvoiceLine> => {
+      const expenseType = findGigType(gigTypes, 'Utgifter', 'Expenses')
+      // Line text follows the client's invoice language, like the rest of the invoice
+      const lang = clients.find((c) => c.id === formData.client_id)?.invoice_language === 'en' ? 'en' : 'sv'
+      const category = expense.category ? categoryLabelStatic(expense.category, lang) : te('expense')
+      const details = expense.notes ? `${expense.supplier} - ${expense.notes}` : expense.supplier
+      return {
+        description: `${category}: ${details}`,
+        amount: String(await invoiceExpenseAmount(expense, targetCurrency, companyCurrency, (from,to)=>getRate(from as SupportedCurrency,to as SupportedCurrency,formData.invoice_date))),
+        gig_type_id: expenseType?.id || '',
+        expenseId: expense.id,
+      }
+    },
+    [gigTypes, te, clients, formData.client_id, formData.invoice_date, effectiveCurrency, companyCurrency],
+  )
 
   const buildLinesFromGigs = useCallback(
-    (gigs: InitialGig[]): InvoiceLine[] => {
-      const client = clients.find((c) => c.id === formData.client_id)
+    (gigs: InitialGig[], clientId = formData.client_id): InvoiceLine[] => {
+      const client = clients.find((c) => c.id === clientId)
       const useEnglish = client?.invoice_language === 'en'
       const invoiceLang = client?.invoice_language || 'sv'
       // Format dates matching the PDF output: sv → yyyy-MM-dd, en → dd/MM/yyyy
@@ -303,6 +413,7 @@ export function CreateInvoiceDialog({
           description: gig.project_name
             ? `${typeName} - ${gig.project_name} - ${dateDescription}`
             : `${typeName} - ${dateDescription}`,
+          sourceGigId: gig.id,
           amount: gig.fee.toString(),
           gig_type_id: gig.gig_type_id,
         })
@@ -311,6 +422,7 @@ export function CreateInvoiceDialog({
           const konsertType = findGigType(gigTypes, 'Konsert', 'Concert')
           newLines.push({
             description: `${tg('travelExpense')} - ${dateDescription}`,
+            sourceGigId: gig.id,
             amount: gig.travel_expense.toString(),
             gig_type_id: konsertType?.id || gig.gig_type_id,
           })
@@ -323,51 +435,71 @@ export function CreateInvoiceDialog({
 
   // Auto-populate form when initialGig or initialGigs are provided (once per dialog open)
   useEffect(() => {
-    if (!open || gigTypes.length === 0 || initializedRef.current) return
+    if (!open || !initialSourcesActive || gigTypes.length === 0 || initializedRef.current) return
 
     const gigs = initialGigs || (initialGig ? [initialGig] : null)
     if (!gigs || gigs.length === 0) return
 
     const firstGig = gigs[0]
-    const client = clients.find((c) => c.id === firstGig.client_id)
-    const combinedNotes = gigs
-      .map((g) => g.invoice_notes)
-      .filter(Boolean)
-      .join('\n')
-
-    setFormData({
-      client_id: firstGig.client_id,
-      invoice_date: localToday(),
-      payment_terms: firstGig.client_payment_terms.toString(),
-      reference_person: client?.reference_person || '',
-      notes: combinedNotes,
-    })
-
-    setSelectedGigIds(new Set(gigs.map((g) => g.id)))
-    setClientGigs(gigs)
-    setLines(buildLinesFromGigs(gigs))
+    const client = clients.find(c => c.id === firstGig.client_id)
+    if (!client) return
+    let cancelled = false
+    let finished = false
     initializedRef.current = true
-  }, [open, initialGig, initialGigs, gigTypes, clients, buildLinesFromGigs])
+    setInitializationError(false)
+    setConvertingReceipt(true)
+    const invoiceDate = localToday()
+    const currencies = new Set(gigs.map(g => g.currency || companyCurrency))
+    const targetCurrency = currencies.size === 1 ? [...currencies][0] : companyCurrency
+    void Promise.all(gigs.map(gig => convertInvoiceLines(
+      buildLinesFromGigs([gig], firstGig.client_id), gig.currency || companyCurrency, targetCurrency,
+      (from, to) => getRate(from as SupportedCurrency, to as SupportedCurrency, invoiceDate),
+    ))).then(groups => {
+      if (cancelled) return
+      finished = true
+      setFormData({
+        client_id: firstGig.client_id, invoice_date: invoiceDate,
+        payment_terms: firstGig.client_payment_terms.toString(),
+        reference_person: client.reference_person || '',
+        notes: gigs.map(g => g.invoice_notes).filter(Boolean).join('\n'),
+      })
+      setSelectedGigIds(new Set(gigs.map(g => g.id)))
+      setClientGigs(gigs)
+      setLines(groups.flat())
+      setCurrencyOverride(targetCurrency)
+    }).catch(() => {
+      if (!cancelled) { finished = true; setInitializationError(true) }
+    }).finally(() => { if (!cancelled) setConvertingReceipt(false) })
+    return () => { cancelled = true; if (!finished) initializedRef.current = false }
+  }, [open, initialSourcesActive, initialGig, initialGigs, gigTypes, clients, buildLinesFromGigs, companyCurrency, initializationAttempt])
 
   async function loadClientGigs(clientId: string) {
+    const request = ++clientGigRequest.current
+    setClientGigs([])
+    setClientGigsError(false)
+    setClientGigsLoading(true)
+    try {
     // Gigs already invoiced — via the junction table AND the legacy gig_id link.
-    const [{ data: linkedGigs }, { data: legacyLinked }] = await Promise.all([
+    const [{ data: linkedGigs, error: linkedError }, { data: legacyLinked, error: legacyError }] = await Promise.all([
       supabase.from('invoice_gigs').select('gig_id'),
       supabase.from('invoices').select('gig_id').not('gig_id', 'is', null),
     ])
+    if (request !== clientGigRequest.current) return
+    if (linkedError || legacyError) throw linkedError || legacyError
     const linkedGigIds = new Set<string>([
       ...(linkedGigs || []).map((g: { gig_id: string }) => g.gig_id),
       ...(legacyLinked || []).map((i: { gig_id: string | null }) => i.gig_id).filter((id): id is string => !!id),
     ])
 
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('gigs')
       .select(
         `
         id, fee, travel_expense, date, start_date, end_date, total_days,
         project_name, invoice_notes, client_id, currency,
         client:clients(name, payment_terms),
-        gig_type:gig_types(id, name, name_en, vat_rate)
+        gig_type:gig_types(id, name, name_en, vat_rate),
+        expenses(id,supplier,amount,amount_base,currency,category,notes)
       `,
       )
       .eq('client_id', clientId)
@@ -375,6 +507,8 @@ export function CreateInvoiceDialog({
       .not('fee', 'is', null)
       .order('date', { ascending: false })
 
+    if (request !== clientGigRequest.current) return
+    if (error) throw error
     const gigs: InitialGig[] = (data || [])
       .filter((g) => !linkedGigIds.has(g.id))
       .map((g) => {
@@ -400,44 +534,76 @@ export function CreateInvoiceDialog({
           gig_type_id: gigType?.id || '',
           gig_type_name: gigType?.name || '',
           gig_type_name_en: gigType?.name_en || null,
-          gig_type_vat_rate: gigType?.vat_rate || 25,
+          gig_type_vat_rate: gigType?.vat_rate ?? 25,
           client_payment_terms: client?.payment_terms || 30,
           currency: g.currency || undefined,
+          expenses: g.expenses || [],
         }
       })
 
     setClientGigs(gigs)
+    } catch {
+      if (request === clientGigRequest.current) setClientGigsError(true)
+    } finally {
+      if (request === clientGigRequest.current) setClientGigsLoading(false)
+    }
   }
 
-  function toggleGig(gig: InitialGig) {
+  async function toggleGig(gig: InitialGig) {
+    if (loading || pendingSave || convertingReceipt) return
     const newIds = new Set(selectedGigIds)
-    if (newIds.has(gig.id)) {
-      newIds.delete(gig.id)
-    } else {
-      newIds.add(gig.id)
-    }
-    setSelectedGigIds(newIds)
+    const adding = !newIds.has(gig.id)
+    if (adding) newIds.add(gig.id)
+    else newIds.delete(gig.id)
+    const hasExistingAmounts = lines.some(line => line.amount.trim() !== '')
+    const targetCurrency = adding && !selectedGigIds.size && !hasExistingAmounts && !currencyOverride
+      ? gig.currency || companyCurrency
+      : effectiveCurrency
+    setConvertingReceipt(true)
+    try {
+      const added = adding ? await convertInvoiceLines(
+        buildLinesFromGigs([gig]), gig.currency || companyCurrency, targetCurrency,
+        (from, to) => getRate(from as SupportedCurrency, to as SupportedCurrency, formData.invoice_date),
+      ) : []
+      setDirty(true)
+      setLines(current => reconcileGigLines(current, newIds, added))
+      setCurrencyOverride(targetCurrency)
+      setSelectedGigIds(newIds)
+      const selectedGigs = clientGigs.filter(g => newIds.has(g.id))
+      const combinedNotes = selectedGigs.map(g => g.invoice_notes).filter(Boolean).join('\n')
+      const previousGeneratedNotes = clientGigs.filter(g => selectedGigIds.has(g.id))
+        .map(g => g.invoice_notes).filter(Boolean).join('\n')
+      setFormData(prev => ({ ...prev, notes: prev.notes === previousGeneratedNotes ? combinedNotes : prev.notes }))
+    } catch { toast.error(t('invoiceConversionError')) }
+    finally { setConvertingReceipt(false) }
+  }
 
-    const selectedGigs = clientGigs.filter((g) => newIds.has(g.id))
-    setLines(buildLinesFromGigs(selectedGigs))
-
-    const combinedNotes = selectedGigs
-      .map((g) => g.invoice_notes)
-      .filter(Boolean)
-      .join('\n')
-    setFormData((prev) => ({ ...prev, notes: combinedNotes }))
+  async function changeInvoiceCurrency(next: string) {
+    if (loading || pendingSave || convertingReceipt) return
+    setConvertingReceipt(true)
+    try {
+      const converted = await convertInvoiceLines(lines, effectiveCurrency, next,
+        (from, to) => getRate(from as SupportedCurrency, to as SupportedCurrency, formData.invoice_date))
+      setDirty(true)
+      setLines(converted)
+      setCurrencyOverride(next)
+    } catch { toast.error(t('invoiceConversionError')) }
+    finally { setConvertingReceipt(false) }
   }
 
   function addLine() {
+    setDirty(true)
     const defaultType = findGigType(gigTypes, 'Undervisning', 'Teaching')
     setLines([...lines, { description: '', amount: '', gig_type_id: defaultType?.id || '' }])
   }
 
   function removeLine(index: number) {
+    setDirty(true)
     setLines(lines.filter((_, i) => i !== index))
   }
 
   function updateLine(index: number, field: keyof InvoiceLine, value: string) {
+    setDirty(true)
     const newLines = [...lines]
     newLines[index] = { ...newLines[index], [field]: value }
     setLines(newLines)
@@ -445,9 +611,16 @@ export function CreateInvoiceDialog({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
+    if (loading || convertingReceipt || checkingAttempt || initializationError) return
+    if (saveAttempt.current) { await persistAttempt(); return }
     if (!canCreateInvoice) return
     if (!formData.client_id) {
       toast.error(t('clientRequired'))
+      return
+    }
+
+    if (hasMissingLineType) {
+      toast.error(t('lineTypeRequired'), { id: 'invoice-line-type-required' })
       return
     }
 
@@ -480,146 +653,53 @@ export function CreateInvoiceDialog({
       }
     }
 
-    // Get an atomic, never-reused invoice number from the DB counter (the
-    // client-side max+1 in `nextInvoiceNumber` is only for the preview and is
-    // race-prone / can reuse a deleted number). Fall back to it if the RPC fails.
-    let invoiceNumber = nextInvoiceNumber
-    if (companyId) {
-      const { data: rpcNum, error: rpcErr } = await supabase.rpc('get_next_invoice_number', { cid: companyId })
-      if (!rpcErr && rpcNum != null) invoiceNumber = rpcNum as number
+    saveAttempt.current = {
+      p_request_id: crypto.randomUUID(),
+      p_invoice: {
+        client_id: formData.client_id, invoice_date: formData.invoice_date, due_date: dueDate,
+        subtotal, vat_rate: primaryVatRate, vat_amount: vatAmount, total,
+        total_base: totalBase, currency: effectiveCurrency, exchange_rate: exchangeRate,
+        reference_person_override: referencePersonOverride, notes: formData.notes || null,
+        reverse_charge: isReverseCharge, customer_vat_number: isReverseCharge ? client?.vat_number || null : null,
+      },
+      p_lines: previewLines.map((line, index) => ({...line, sort_order:index})),
+      p_gig_ids: Array.from(selectedGigIds),
     }
-
-    const { data: invoice, error: invoiceError } = await supabase
-      .from('invoices')
-      .insert([
-        {
-          client_id: formData.client_id,
-          gig_id: null,
-          invoice_number: invoiceNumber,
-          invoice_date: formData.invoice_date,
-          due_date: dueDate,
-          subtotal,
-          vat_rate: primaryVatRate,
-          vat_amount: vatAmount,
-          total,
-          total_base: totalBase,
-          currency: effectiveCurrency,
-          exchange_rate: exchangeRate,
-          status: 'draft',
-          reference_person_override: referencePersonOverride,
-          notes: formData.notes || null,
-          reverse_charge: isReverseCharge,
-          customer_vat_number: isReverseCharge ? client?.vat_number || null : null,
-        },
-      ])
-      .select()
-      .single()
-
-    if (invoiceError) {
-      console.error('Error creating invoice:', invoiceError)
-      toast.error(t('couldNotCreateInvoice') + ': ' + invoiceError.message)
+    try {
+      if (!attemptOwner.current) throw new Error('Missing invoice owner')
+      writePendingInvoice(sessionStorage, attemptOwner.current, saveAttempt.current)
+    } catch {
+      saveAttempt.current = null
       setLoading(false)
+      toast.error(t('pendingSaveUnavailable'))
       return
     }
+    await persistAttempt()
+  }
 
-    const linesData = previewLines.map((line, index) => ({
-      invoice_id: invoice.id,
-      description: line.description,
-      amount: line.amount,
-      vat_rate: line.vat_rate,
-      sort_order: index,
-    }))
-
-    const { error: linesError } = await supabase.from('invoice_lines').insert(linesData)
-
-    if (linesError) {
-      console.error('Error creating invoice lines:', linesError)
-      toast.error(t('couldNotCreateLines') + ': ' + linesError.message)
-      setLoading(false)
-      return
-    }
-
-    // Link gigs via junction table and update their status
-    const gigIdsArray = Array.from(selectedGigIds)
-    if (gigIdsArray.length > 0) {
-      const { error: linkError } = await supabase.from('invoice_gigs').insert(
-        gigIdsArray.map((gigId) => ({
-          invoice_id: invoice.id,
-          gig_id: gigId,
-        })),
-      )
-
-      if (linkError) {
-        console.error('Error linking gigs:', linkError)
-        toast.warning(tToast('gigLinkError'))
-      }
-
-      await supabase.from('gigs').update({ status: 'invoiced' }).in('id', gigIdsArray)
-    } else {
-      // No gig selected — income totals are gig-based, so a standalone invoice
-      // would be invisible. Back it with an auto "Övrigt" gig so it still counts.
-      try {
-        let ovrigtTypeId = findGigType(gigTypes, 'Övrigt', 'Other')?.id
-        if (!ovrigtTypeId) {
-          // Not in the loaded list — reuse an existing type before creating one,
-          // so repeated standalone invoices don't spawn duplicate "Övrigt" types.
-          const { data: existingType } = await supabase
-            .from('gig_types')
-            .select('id')
-            .eq('name', 'Övrigt')
-            .limit(1)
-            .maybeSingle()
-          if (existingType) {
-            ovrigtTypeId = existingType.id
-          } else {
-            const { data: newType, error: typeError } = await supabase
-              .from('gig_types')
-              .insert([{ name: 'Övrigt', name_en: 'Other', vat_rate: 0 }])
-              .select('id')
-              .single()
-            if (typeError) throw typeError
-            ovrigtTypeId = newType.id
-          }
+  async function persistAttempt() {
+    if (!saveAttempt.current) return
+    setLoading(true)
+    setPendingSave(true)
+    try {
+      const {data, error} = await supabase.rpc('create_invoice_with_lines', saveAttempt.current)
+      if (error || !data) {
+        // Confirmed database rejection rolls back the transaction. Unknown
+        // transport outcomes retain the exact payload and key for retry.
+        if (error && /^(22|23|42501|P000[1234])/.test(error.code)) {
+          if (attemptOwner.current) clearPendingInvoice(sessionStorage, attemptOwner.current)
+          saveAttempt.current = null
+          setRecoveredAttempt(null)
+          setPendingSave(false)
         }
-
-        const feeBase =
-          effectiveCurrency === companyCurrency ? subtotal : Math.round(subtotal * exchangeRate * 100) / 100
-
-        const { data: autoGig, error: autoGigError } = await supabase
-          .from('gigs')
-          .insert([
-            {
-              client_id: formData.client_id,
-              gig_type_id: ovrigtTypeId,
-              date: formData.invoice_date,
-              currency: effectiveCurrency,
-              fee: subtotal,
-              exchange_rate: exchangeRate,
-              fee_base: feeBase,
-              status: 'invoiced',
-            },
-          ])
-          .select('id')
-          .single()
-        if (autoGigError) throw autoGigError
-
-        const { error: autoLinkError } = await supabase
-          .from('invoice_gigs')
-          .insert([{ invoice_id: invoice.id, gig_id: autoGig.id }])
-        if (autoLinkError) throw autoLinkError
-      } catch (err) {
-        console.error('Error creating Övrigt gig for standalone invoice:', err)
-        toast.warning(tToast('gigLinkError'))
+        toast.error(t('couldNotCreateInvoice') + ': ' + (error?.message || t('retryUncertainSave')))
+        return
       }
-    }
-
-    // Track usage
-    fetch('/api/usage/increment', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'invoice' }),
-    }).catch(() => {}) // Non-blocking
-
+      if (attemptOwner.current) clearPendingInvoice(sessionStorage, attemptOwner.current)
+      saveAttempt.current = null
+      setRecoveredAttempt(null)
+      setPendingSave(false)
+    setDirty(false)
     setLoading(false)
     setFormData({
       client_id: '',
@@ -631,26 +711,43 @@ export function CreateInvoiceDialog({
     setLines([{ description: '', amount: '', gig_type_id: '' }])
     setSelectedGigIds(new Set())
     setClientGigs([])
+    setCurrencyOverride(null)
     onSuccess()
     onOpenChange(false)
+    } catch { toast.error(t('retryUncertainSave')) }
+    finally { setLoading(false) }
   }
 
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="sm:max-w-[1300px] max-h-[90vh] p-0 gap-0 overflow-hidden w-[calc(100vw-2rem)]"
-        aria-describedby={undefined}
-      >
-        <VisuallyHidden.Root asChild>
-          <DialogTitle>{t('newInvoice')}</DialogTitle>
-        </VisuallyHidden.Root>
-        <form onSubmit={handleSubmit} className="flex flex-col lg:flex-row h-full">
-          {/* Preview Section - Left (hidden on mobile) */}
-          <div className="hidden lg:flex w-[450px] bg-muted/30 p-6 border-r flex-col">
-            <div className="text-sm font-medium text-muted-foreground mb-3">{t('preview')}</div>
-            <div className="flex-1 flex items-start justify-center">
-              <div className="w-full">
-                <InvoicePreview
+  const confirmations = <>
+    <ConfirmDialog open={navigationGuard.active} onOpenChange={next => { if (!next) navigationGuard.reject() }}
+      title={t('discardEditTitle')} description={t(operationPending ? 'invoiceOperationInProgress' : 'discardEditDescription')}
+      confirmLabel={t('discardEdit')} cancelLabel={t('keepEditingInvoice')} confirmDisabled={operationPending}
+      onConfirm={() => { resetDraft(); navigationGuard.accept() }} />
+    <ConfirmDialog open={discardOpen} onOpenChange={setDiscardOpen}
+      title={t('discardEditTitle')} description={t('discardEditDescription')}
+      confirmLabel={t('discardEdit')} cancelLabel={t('keepEditingInvoice')} confirmDisabled={operationPending}
+      onConfirm={() => { resetDraft(); onOpenChange(false) }} />
+    <ConfirmDialog open={pendingClient !== null} onOpenChange={next => { if (!next) setPendingClient(null) }}
+      title={t('changeInvoiceClientTitle')}
+      description={t('changeInvoiceClientDescription')}
+      confirmLabel={t('changeInvoiceClientConfirm')} cancelLabel={tc('cancel')} confirmDisabled={operationPending}
+      onConfirm={() => { if (pendingClient) applyClient(pendingClient) }} />
+  </>
+
+  if (recoveredAttempt && pendingSave) {
+    const savedHeader = recoveredAttempt.p_invoice as { total?: number; currency?: string }
+    return <><Dialog open={open} onOpenChange={() => {}}>
+      <DialogContent aria-describedby="invoice-recovery-description">
+        <DialogTitle>{t('resumeSave')}</DialogTitle>
+        <p id="invoice-recovery-description">{t('retryUncertainSave')}</p>
+        <p className="font-semibold">{savedHeader.total} {savedHeader.currency}</p>
+        <Button disabled={loading} onClick={() => void persistAttempt()}>{loading ? t('saving') : t('retrySave')}</Button>
+      </DialogContent>
+    </Dialog>{confirmations}</>
+  }
+
+  const invoicePreview = (
+    <InvoicePreview
                   company={companySettings ?? null}
                   client={
                     selectedClient
@@ -676,12 +773,30 @@ export function CreateInvoiceDialog({
                   locale={selectedClient?.invoice_language || undefined}
                   currency={effectiveCurrency}
                 />
+  )
+
+  return (
+    <><Dialog open={open} onOpenChange={requestClose}>
+      <DialogContent
+        className="sm:max-w-[1300px] max-h-[90vh] p-0 gap-0 overflow-hidden w-[calc(100vw-2rem)]"
+        aria-describedby={undefined}
+      >
+        <VisuallyHidden.Root asChild>
+          <DialogTitle>{t('newInvoice')}</DialogTitle>
+        </VisuallyHidden.Root>
+        <form onChange={() => setDirty(true)} onSubmit={handleSubmit} className="flex min-w-0 flex-col lg:flex-row h-full">
+          {/* Preview Section - Left (hidden on mobile) */}
+          <div className="hidden lg:flex w-[360px] xl:w-[450px] shrink-0 max-h-[90vh] overflow-y-auto bg-muted/30 p-6 border-r flex-col">
+            <div className="text-sm font-medium text-muted-foreground mb-3">{t('preview')}</div>
+            <div className="flex-1 flex items-start justify-center">
+              <div className="w-full">
+                {invoicePreview}
               </div>
             </div>
           </div>
 
           {/* Form Section - Right */}
-          <div className="flex-1 flex flex-col max-h-[90vh]">
+          <div className="min-w-0 flex-1 flex flex-col max-h-[90vh]">
             {/* Header */}
             <div className="px-6 py-4 border-b">
               <h2 className="text-lg font-semibold">{t('newInvoice')}</h2>
@@ -691,8 +806,19 @@ export function CreateInvoiceDialog({
             </div>
 
             {/* Scrollable Content */}
-            <div className="flex-1 overflow-y-auto px-6 py-4">
-              <div className="space-y-5">
+            <div className="min-w-0 flex-1 overflow-y-auto px-6 py-4">
+              {initializationError && <div role="alert" className="mb-4 rounded-lg border p-3 space-y-2">
+                <p className="text-sm">{t('initialConversionError')}</p>
+                <Button type="button" variant="outline" onClick={() => {
+                  initializedRef.current = false
+                  setInitializationAttempt(value => value + 1)
+                }}>{t('retryInitialConversion')}</Button>
+              </div>}
+              <fieldset disabled={loading || pendingSave || convertingReceipt || initializationError} className="min-w-0 w-full space-y-5">
+                <details className="lg:hidden rounded-lg border bg-muted/20 p-3">
+                  <summary className="cursor-pointer text-sm font-medium py-1">{t('preview')}</summary>
+                  <div className="pt-3">{invoicePreview}</div>
+                </details>
                 {/* Kund */}
                 <div className="space-y-2">
                   <Label>
@@ -700,27 +826,14 @@ export function CreateInvoiceDialog({
                   </Label>
                   <Select
                     value={formData.client_id}
-                    onValueChange={(value) => {
-                      const client = clients.find((c) => c.id === value)
-                      setFormData({
-                        ...formData,
-                        client_id: value,
-                        payment_terms: client?.payment_terms?.toString() || '30',
-                        reference_person: client?.reference_person || '',
-                      })
-                      if (!initialGig && !initialGigs) {
-                        setSelectedGigIds(new Set())
-                        setLines([{ description: '', amount: '', gig_type_id: '' }])
-                        loadClientGigs(value)
-                      }
-                    }}
+                    onValueChange={requestClient}
                     required
                   >
-                    <SelectTrigger className="truncate">
+                    <SelectTrigger className="truncate" aria-label={t('customer')}>
                       <SelectValue placeholder={t('selectClient')} />
                     </SelectTrigger>
                     <SelectContent>
-                      {clients.map((client) => (
+                      {selectableClients(clients, [formData.client_id, ...(initialSourcesActive ? [initialGig?.client_id, ...(initialGigs || []).map(g=>g.client_id)] : [])]).map((client) => (
                         <SelectItem key={client.id} value={client.id}>
                           {client.name}
                         </SelectItem>
@@ -735,6 +848,11 @@ export function CreateInvoiceDialog({
                 </div>
 
                 {/* Uppdrag att fakturera */}
+                {clientGigsLoading && <p role="status" className="text-sm text-muted-foreground">{t('loadingClientGigs')}</p>}
+                {clientGigsError && <div role="alert" className="rounded-lg border p-3 text-sm space-y-2">
+                  <p>{t('clientGigsLoadFailed')}</p>
+                  <Button type="button" variant="outline" onClick={() => void loadClientGigs(formData.client_id)}>{t('retryClientGigs')}</Button>
+                </div>}
                 {clientGigs.length > 0 && (
                   <div className="space-y-2">
                     <Label>{t('gigsToInvoice')}</Label>
@@ -746,17 +864,17 @@ export function CreateInvoiceDialog({
                             ? `${parseLocalDate(gig.start_date).toLocaleDateString(formatLocale)} - ${parseLocalDate(gig.end_date).toLocaleDateString(formatLocale)}`
                             : parseLocalDate(gig.date).toLocaleDateString(formatLocale)
                         return (
-                          <div
+                          <label
+                            htmlFor={`invoice-gig-${gig.id}`}
                             key={gig.id}
                             className={`flex items-center gap-2 p-2 rounded text-sm cursor-pointer transition-colors ${
                               isSelected ? 'bg-primary/10 border border-primary/20' : 'hover:bg-muted/50'
                             }`}
-                            onClick={() => toggleGig(gig)}
                           >
                             <Checkbox
+                              id={`invoice-gig-${gig.id}`}
                               checked={isSelected}
                               onCheckedChange={() => toggleGig(gig)}
-                              onClick={(e) => e.stopPropagation()}
                             />
                             <div className="flex-1 min-w-0">
                               <span className="font-medium">
@@ -772,18 +890,16 @@ export function CreateInvoiceDialog({
                                 formatLocale,
                               )}
                             </span>
-                          </div>
+                          </label>
                         )
                       })}
                       {selectedGigIds.size > 0 && (
                         <div className="pt-2 border-t mt-1 text-sm text-muted-foreground flex justify-between">
                           <span>{t('gigsSelected', { count: selectedGigIds.size })}</span>
                           <span className="font-medium">
-                            {clientGigs
-                              .filter((g) => selectedGigIds.has(g.id))
-                              .reduce((sum, g) => sum + g.fee + (g.travel_expense || 0), 0)
-                              .toLocaleString(formatLocale)}{' '}
-                            {currencyLabel}
+                            {currencyTotals(clientGigs.filter(g => selectedGigIds.has(g.id))
+                              .map(g => ({ amount: g.fee + (g.travel_expense || 0), currency: g.currency || companyCurrency })))
+                              .map(({ amount, currency }) => `${amount.toLocaleString(formatLocale)} ${currency}`).join(' · ')}
                           </span>
                         </div>
                       )}
@@ -828,8 +944,8 @@ export function CreateInvoiceDialog({
                 {/* Valuta */}
                 <div className="space-y-2">
                   <Label>{tc('currency')}</Label>
-                  <Select value={effectiveCurrency} onValueChange={(value) => setCurrencyOverride(value)}>
-                    <SelectTrigger className="w-[120px]">
+                  <Select value={effectiveCurrency} onValueChange={(value) => void changeInvoiceCurrency(value)}>
+                    <SelectTrigger aria-label={tc('currency')} className="w-[120px]">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -852,18 +968,19 @@ export function CreateInvoiceDialog({
                     </Button>
                   </div>
 
+                  {hasMissingLineType && <p role="status" className="text-sm text-amber-800 dark:text-amber-200">{t('lineTypeRequired')}</p>}
                   <div className="space-y-2">
                     {lines.map((line, index) => (
-                      <div key={index} className="flex gap-2 items-center">
+                      <div key={index} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:flex gap-2 items-center">
                         <Input
-                          className="flex-1"
+                          className="col-span-3 min-w-0 sm:flex-1"
                           placeholder={t('description')}
                           value={line.description}
                           onChange={(e) => updateLine(index, 'description', e.target.value)}
                           required
                         />
                         <Input
-                          className="w-24"
+                          className="w-full sm:w-24 min-w-0"
                           type="number"
                           step="any"
                           placeholder={t('amount')}
@@ -875,8 +992,10 @@ export function CreateInvoiceDialog({
                           value={line.gig_type_id}
                           onValueChange={(value) => updateLine(index, 'gig_type_id', value)}
                         >
-                          <SelectTrigger className="w-40 truncate">
-                            <SelectValue placeholder={t('type')} />
+                          <SelectTrigger aria-label={`${t('type')} ${index + 1}`} title={gigTypes.find(type => type.id === line.gig_type_id)?.name} aria-invalid={!gigTypes.some((type) => type.id === line.gig_type_id)} className="w-full sm:w-40 min-w-0 truncate">
+                            <SelectValue placeholder={t('type')}>{gigTypes.find(type => type.id === line.gig_type_id) && (
+                              <span className="flex min-w-0 items-center gap-1"><span className="shrink-0">{gigTypes.find(type => type.id === line.gig_type_id)?.vat_rate}%</span><span className="truncate">{gigTypes.find(type => type.id === line.gig_type_id)?.name}</span></span>
+                            )}</SelectValue>
                           </SelectTrigger>
                           <SelectContent>
                             {gigTypes.map((type) => (
@@ -918,7 +1037,7 @@ export function CreateInvoiceDialog({
 
                 {/* Kopplade kvitton */}
                 {(() => {
-                  const allGigs = initialGigs || (initialGig ? [initialGig] : [])
+                  const allGigs = clientGigs.length ? clientGigs : initialSourcesActive ? initialGigs || (initialGig ? [initialGig] : []) : []
                   const allExpenses = allGigs.filter((g) => selectedGigIds.has(g.id)).flatMap((g) => g.expenses || [])
                   if (allExpenses.length === 0) return null
                   return (
@@ -929,10 +1048,7 @@ export function CreateInvoiceDialog({
                           {t('addReceiptsAsLines')}
                         </Label>
                         <span className="text-sm text-muted-foreground">
-                          {allExpenses
-                            .reduce((sum, e) => sum + (e.amount_base || e.amount), 0)
-                            .toLocaleString(formatLocale)}{' '}
-                          {currencyLabel}
+                          {currencyTotals(allExpenses.map(expense=>({amount:expense.amount,currency:expense.currency || null}))).map(({amount,currency}) => `${amount.toLocaleString(formatLocale)} ${currency || '—'}`).join(' · ')}
                         </span>
                       </div>
                       <div className="space-y-1.5">
@@ -946,23 +1062,13 @@ export function CreateInvoiceDialog({
                               <Checkbox
                                 id={`expense-${expense.id}`}
                                 checked={isAdded}
-                                onCheckedChange={(checked) => {
-                                  if (checked) {
-                                    const expenseType = findGigType(gigTypes, 'Utgifter', 'Expenses')
-                                    const category = expense.category || te('expense')
-                                    const details = expense.notes
-                                      ? `${expense.supplier} - ${expense.notes}`
-                                      : expense.supplier
-                                    const newLine: InvoiceLine = {
-                                      description: `${category}: ${details}`,
-                                      amount: (expense.amount_base || expense.amount).toString(),
-                                      gig_type_id: expenseType?.id || '',
-                                      expenseId: expense.id,
-                                    }
-                                    setLines([...lines, newLine])
-                                  } else {
-                                    setLines(lines.filter((line) => line.expenseId !== expense.id))
-                                  }
+                                disabled={convertingReceipt}
+                                onCheckedChange={async (checked) => {
+                                  if (!checked) { setDirty(true); setLines(current=>current.filter(line=>line.expenseId!==expense.id)); return }
+                                  setConvertingReceipt(true)
+                                  try { const line = await expenseLine(expense); setDirty(true); setLines(current=>current.some(l=>l.expenseId===expense.id)?current:[...current,line]) }
+                                  catch { toast.error(t('receiptConversionError')) }
+                                  finally { setConvertingReceipt(false) }
                                 }}
                               />
                               <label htmlFor={`expense-${expense.id}`} className="flex-1 cursor-pointer truncate">
@@ -971,11 +1077,11 @@ export function CreateInvoiceDialog({
                               </label>
                               {expense.category && (
                                 <Badge variant="outline" className="text-xs shrink-0">
-                                  {expense.category}
+                                  {categoryLabel(expense.category, te)}
                                 </Badge>
                               )}
                               <span className="font-medium shrink-0">
-                                {(expense.amount_base || expense.amount).toLocaleString(formatLocale)} {currencyLabel}
+                                {expense.amount.toLocaleString(formatLocale)} {expense.currency || '—'}
                               </span>
                             </div>
                           )
@@ -984,13 +1090,17 @@ export function CreateInvoiceDialog({
                     </div>
                   )
                 })()}
-              </div>
+              </fieldset>
             </div>
 
+            {pendingSave && <p role="status" className="px-6 py-2 text-sm">{t('retryUncertainSave')}</p>}
             {/* Footer */}
             {!canCreateInvoice && (
               <div className="px-6 pb-2">
                 <UpgradePrompt
+                  loading={planLoading}
+                  loadError={loadError}
+                  onRetry={refresh}
                   type="invoice"
                   current={usage?.invoice_count || 0}
                   limit={limits.invoices === Infinity ? 0 : limits.invoices}
@@ -999,17 +1109,17 @@ export function CreateInvoiceDialog({
               </div>
             )}
             <DialogFooter className="px-6 py-4 border-t">
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={loading}>
+              <Button type="button" variant="outline" onClick={() => requestClose(false)} disabled={operationPending}>
                 {tc('cancel')}
               </Button>
-              <Button type="submit" disabled={loading || !canCreateInvoice}>
+              <Button type="submit" disabled={loading || convertingReceipt || checkingAttempt || (!canCreateInvoice && !pendingSave)}>
                 {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                {t('createInvoice')}
+                {pendingSave ? t('retrySave') : t('createInvoice')}
               </Button>
             </DialogFooter>
           </div>
         </form>
       </DialogContent>
-    </Dialog>
+    </Dialog>{confirmations}</>
   )
 }

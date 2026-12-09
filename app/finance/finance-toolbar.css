@@ -1,0 +1,51 @@
+@media (max-width: 639px) {
+  .finance-section-tabs [role="tab"] svg {
+    display: none;
+  }
+  .invoice-summary-grid [data-slot="card"] {
+    gap: 0.375rem;
+  }
+  .invoice-summary-grid [data-slot="card-header"] {
+    padding-bottom: 0;
+  }
+  .invoice-summary-grid [data-slot="card-content"] {
+    margin-top: auto;
+  }
+}
+
+@media (max-width: 359px) {
+  .finance-section-tabs {
+    --action-tab-padding-inline: 2px;
+  }
+  .finance-section-tabs.amida-action-tabs [role="tab"] {
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 639px) {
+  .pending-invoices-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .pending-invoices-table tbody { display: block; }
+  .pending-invoices-table tbody tr {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) 44px;
+    align-items: center;
+    padding-block: 8px;
+  }
+  .pending-invoices-table td {
+    padding: 1px 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .pending-invoices-table td:first-child { grid-column: 1; grid-row: 1 / 4; }
+  .pending-invoices-table td:nth-child(2) { grid-column: 2; grid-row: 2; }
+  .pending-invoices-table td:nth-child(3) { grid-column: 2; grid-row: 1; }
+  .pending-invoices-table td:nth-child(5) { grid-column: 2; grid-row: 3; }
+  .pending-invoices-table td:last-child { grid-column: 3; grid-row: 1 / 4; }
+  .pending-invoices-table td:last-child button { min-width: 44px; min-height: 44px; }
+}

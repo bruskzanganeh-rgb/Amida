@@ -1,0 +1,7 @@
+@media (max-width:767px) {
+ .row { flex-direction:column; align-items:stretch; gap:8px; padding:10px; }
+ .filename { white-space:normal; overflow-wrap:anywhere; font-size:14px; line-height:1.45; }
+ .actions { width:100%; gap:4px; }
+ .actions > button[role="combobox"] { flex:1; min-width:0; max-width:calc(100% - 144px); font-size:13px; }
+ .actions > button:not([role="combobox"]) { flex:0 0 44px; width:44px; min-height:44px; }
+}

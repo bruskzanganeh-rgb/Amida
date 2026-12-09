@@ -1,8 +1,10 @@
 'use client'
 
 import useSWR from 'swr'
+import { useEffect, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { readJsonSafe } from '@/lib/http'
+import { ACCOUNT_DATA_CHANGED } from '@/lib/account-data-events'
 
 const supabase = createClient()
 
@@ -44,22 +46,31 @@ export type CompanyMember = {
 }
 
 export function useCompany() {
+  const [userId, setUserId] = useState<string | null | undefined>(undefined)
+  useEffect(() => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUserId(session?.user.id ?? null)
+    })
+    return () => subscription.unsubscribe()
+  }, [])
   const { data, error, isLoading, mutate } = useSWR(
-    'company',
-    async () => {
+    userId ? ['company', userId] : null,
+    async ([, expectedUserId]) => {
       const {
         data: { user },
       } = await supabase.auth.getUser()
-      if (!user) throw new Error('Not authenticated')
+      if (!user || user.id !== expectedUserId) throw new Error('Account changed')
 
       // Get membership
       const { data: membership, error: memError } = await supabase
         .from('company_members')
         .select('*')
         .eq('user_id', user.id)
-        .single()
+        .is('removed_at', null)
+        .maybeSingle()
 
-      if (memError || !membership) return null
+      if (memError) throw new Error('Could not load company membership')
+      if (!membership) return null
 
       // Get company
       const { data: company, error: compError } = await supabase
@@ -68,25 +79,17 @@ export function useCompany() {
         .eq('id', membership.company_id)
         .single()
 
-      if (compError || !company) return null
+      if (compError || !company) throw new Error('Could not load company')
 
       // Get all members with emails via server endpoint
-      let members: CompanyMember[] = []
-      try {
-        const res = await fetch('/api/company/members')
-        if (res.ok) {
-          const json = await readJsonSafe<{ members?: CompanyMember[] }>(res)
-          members = json?.members || []
-        }
-      } catch {
-        // Fallback to basic query without emails
-        const { data: basicMembers } = await supabase
-          .from('company_members')
-          .select('*')
-          .eq('company_id', membership.company_id)
-          .order('joined_at')
-        members = (basicMembers || []) as CompanyMember[]
+      const res = await fetch('/api/company/members')
+      const json = await readJsonSafe<{ members?: CompanyMember[] }>(res)
+      if (!res.ok || !Array.isArray(json?.members)) throw new Error('Could not load company members')
+      // Reject a response issued after authentication moved to another company.
+      if (json.members.some(member => member.company_id !== membership.company_id)) {
+        throw new Error('Company changed')
       }
+      const members = json.members
 
       return {
         company: company as Company,
@@ -100,10 +103,17 @@ export function useCompany() {
     },
   )
 
+  useEffect(() => {
+    const refresh = () => { void mutate() }
+    window.addEventListener(ACCOUNT_DATA_CHANGED, refresh)
+    return () => window.removeEventListener(ACCOUNT_DATA_CHANGED, refresh)
+  }, [mutate])
+
   const allMembers = data?.members ?? []
   const activeMembers = allMembers.filter((m) => !m.removed_at)
 
   return {
+    userId,
     company: data?.company ?? null,
     companyId: data?.company?.id ?? null,
     role: data?.membership?.role ?? null,
@@ -111,7 +121,7 @@ export function useCompany() {
     fullName: data?.membership?.full_name ?? null,
     members: activeMembers,
     allMembers,
-    loading: isLoading,
+    loading: userId === undefined || isLoading,
     error,
     mutate,
   }

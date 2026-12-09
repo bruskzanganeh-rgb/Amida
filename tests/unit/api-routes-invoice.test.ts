@@ -1,402 +1,90 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-
-// ---------------------------------------------------------------------------
-// Mocks
-// ---------------------------------------------------------------------------
-
-vi.mock('@/lib/supabase/server', () => ({
-  createClient: vi.fn(),
-}))
-
-vi.mock('@/lib/supabase/admin', () => ({
-  createAdminClient: vi.fn(),
-}))
-
-vi.mock('@/lib/rate-limit', () => ({
-  rateLimit: vi.fn(() => ({ success: true, remaining: 10 })),
-  rateLimitResponse: vi.fn(() => new Response(JSON.stringify({ error: 'Too many requests' }), { status: 429 })),
-}))
-
-vi.mock('@/lib/usage', () => ({
-  checkUsageLimit: vi.fn(),
-  incrementUsage: vi.fn(),
-}))
-
-vi.mock('@/lib/activity', () => ({
-  logActivity: vi.fn(),
-}))
-
-vi.mock('@/lib/pdf/generator', () => ({
-  generateInvoicePdf: vi.fn().mockResolvedValue(Buffer.from('fake-pdf')),
-}))
-
-vi.mock('resend', () => ({
-  Resend: class MockResend {
-    emails = { send: vi.fn().mockResolvedValue({ id: 'email-1' }) }
-  },
-}))
-
-import { createClient } from '@/lib/supabase/server'
-import { createAdminClient } from '@/lib/supabase/admin'
-import { rateLimit } from '@/lib/rate-limit'
-import { checkUsageLimit, incrementUsage } from '@/lib/usage'
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function mockUser(id = 'user-1', email = 'test@test.com') {
-  return { id, email }
+import {beforeEach,describe,expect,it,vi} from 'vitest'
+vi.mock('@/lib/supabase/server',()=>({createClient:vi.fn()}))
+vi.mock('@/lib/supabase/admin',()=>({createAdminClient:vi.fn()}))
+vi.mock('@/lib/rate-limit',()=>({rateLimit:vi.fn(()=>({success:true})),rateLimitResponse:()=>new Response('{}',{status:429})}))
+vi.mock('@/lib/usage',()=>({checkUsageLimit:vi.fn()}))
+vi.mock('@/lib/effective-subscription',()=>({getEffectiveSubscription:vi.fn(async()=>({plan:'pro'}))}))
+vi.mock('@/lib/pdf/generator',()=>({generateInvoicePdf:vi.fn(async()=>Buffer.from('original PDF bytes'))}))
+vi.mock('@/lib/invoices/deliver-request',async importOriginal=>({...await importOriginal<object>(),findMailRequest:vi.fn(),deliverMailRequest:vi.fn()}))
+import {createClient} from '@/lib/supabase/server'
+import {createAdminClient} from '@/lib/supabase/admin'
+import {rateLimit} from '@/lib/rate-limit'
+import {checkUsageLimit} from '@/lib/usage'
+import {generateInvoicePdf} from '@/lib/pdf/generator'
+import {findMailRequest,deliverMailRequest,mailInputHash} from '@/lib/invoices/deliver-request'
+const id='910615c8-5788-422a-a43f-8fd9007b6dc6'
+function chain(data:unknown,error:unknown=null){
+ const result={data,error};const q:Record<string,unknown>={then:(resolve:(v:unknown)=>void)=>resolve(result)}
+ for(const name of ['select','eq','in','order','limit'])q[name]=()=>q
+ q.single=q.maybeSingle=async()=>result
+ return q
 }
-
-function mockAuthClient(user: ReturnType<typeof mockUser> | null = mockUser()) {
-  return {
-    auth: {
-      getUser: vi.fn().mockResolvedValue({ data: { user } }),
-    },
-    from: vi.fn(),
-  }
-}
-
-function chainMock(data: unknown = null, error: unknown = null) {
-  const result = { data, error }
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const chain: any = {}
-  const thenFn = (resolve: (v: unknown) => void) => resolve(result)
-  const methods = ['select', 'insert', 'update', 'delete', 'eq', 'in', 'order', 'limit']
-  for (const m of methods) {
-    chain[m] = vi.fn().mockReturnValue(chain)
-  }
-  chain.single = vi.fn().mockResolvedValue(result)
-  chain.maybeSingle = vi.fn().mockResolvedValue(result)
-  chain.then = thenFn
-  return chain
-}
-
-// ---------------------------------------------------------------------------
-// 40. invoices/send-email POST
-// ---------------------------------------------------------------------------
-
-describe('POST /api/invoices/send-email', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    vi.mocked(rateLimit).mockReturnValue({ success: true, remaining: 5 })
-    process.env.NEXT_PUBLIC_SUPABASE_URL = 'http://localhost:54321'
-  })
-
-  it('returns 429 when rate limited', async () => {
-    vi.mocked(rateLimit).mockReturnValue({ success: false, remaining: 0 })
-
-    const { POST } = await import('@/app/api/invoices/send-email/route')
-    const req = new Request('http://localhost/api/invoices/send-email', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    })
-    const res = await POST(req as never)
-    expect(res.status).toBe(429)
-  })
-
-  it('returns 401 when not authenticated', async () => {
-    const client = mockAuthClient(null)
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const { POST } = await import('@/app/api/invoices/send-email/route')
-    const req = new Request('http://localhost/api/invoices/send-email', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    })
-    const res = await POST(req as never)
-    expect(res.status).toBe(401)
-  })
-
-  it('returns 400 when required fields are missing', async () => {
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const { POST } = await import('@/app/api/invoices/send-email/route')
-    const req = new Request('http://localhost/api/invoices/send-email', {
-      method: 'POST',
-      body: JSON.stringify({ invoiceId: 'inv1' }),
-    })
-    const res = await POST(req as never)
-    expect(res.status).toBe(400)
-  })
-
-  it('returns 403 when email limit reached', async () => {
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-    vi.mocked(checkUsageLimit).mockResolvedValue({
-      allowed: false,
-      current: 2,
-      limit: 2,
-    } as never)
-
-    const { POST } = await import('@/app/api/invoices/send-email/route')
-    const req = new Request('http://localhost/api/invoices/send-email', {
-      method: 'POST',
-      body: JSON.stringify({ invoiceId: 'inv1', to: 'client@test.com', subject: 'Invoice' }),
-    })
-    const res = await POST(req as never)
-    expect(res.status).toBe(403)
-  })
-
-  it('returns 404 when invoice not found', async () => {
-    const client = mockAuthClient()
-    client.from.mockReturnValue(chainMock(null, { message: 'not found' }))
-    vi.mocked(createClient).mockResolvedValue(client as never)
-    vi.mocked(checkUsageLimit).mockResolvedValue({ allowed: true } as never)
-    vi.mocked(createAdminClient).mockReturnValue({ from: vi.fn() } as never)
-
-    const { POST } = await import('@/app/api/invoices/send-email/route')
-    const req = new Request('http://localhost/api/invoices/send-email', {
-      method: 'POST',
-      body: JSON.stringify({ invoiceId: 'inv1', to: 'client@test.com', subject: 'Invoice' }),
-    })
-    const res = await POST(req as never)
-    expect(res.status).toBe(404)
-  })
-
-  it('sends email on happy path', async () => {
-    const invoiceData = {
-      id: 'inv1',
-      invoice_number: 42,
-      invoice_date: '2026-01-01',
-      due_date: '2026-01-31',
-      subtotal: 1000,
-      vat_rate: 25,
-      vat_amount: 250,
-      total: 1250,
-      status: 'draft',
-      notes: null,
-      reverse_charge: false,
-      customer_vat_number: null,
-      reference_person_override: null,
-      currency: 'SEK',
-      sent_date: null,
-      client: {
-        name: 'Client A',
-        email: 'client@test.com',
-        org_number: null,
-        address: null,
-        payment_terms: 30,
-        reference_person: null,
-        invoice_language: 'sv',
-      },
-    }
-
-    const companyData = {
-      company_name: 'Test AB',
-      org_number: '123',
-      address: 'Test St',
-      email: 'company@test.com',
-      phone: '123',
-      bank_account: '1234',
-    }
-
-    const client = mockAuthClient()
-    let callCount = 0
-    client.from.mockImplementation(() => {
-      callCount++
-      if (callCount === 1) return chainMock(invoiceData) // invoice
-      if (callCount === 2) return chainMock({ plan: 'pro', status: 'active' }) // subscription
-      if (callCount === 3) return chainMock({ company_id: 'c1' }) // membership
-      if (callCount === 4) return chainMock(companyData) // company
-      if (callCount === 5) return chainMock([{ description: 'Service', amount: 1000, vat_rate: 25 }]) // lines
-      if (callCount === 6) return chainMock({ value: 'Amida' }) // branding
-      return chainMock(null, null) // remaining
-    })
-    vi.mocked(createClient).mockResolvedValue(client as never)
-    vi.mocked(checkUsageLimit).mockResolvedValue({ allowed: true } as never)
-    vi.mocked(incrementUsage).mockResolvedValue(undefined)
-
-    const adminCh = chainMock([{ key: 'resend_api_key', value: 'test-key' }], null)
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(adminCh),
-      storage: {
-        from: vi.fn().mockReturnValue({
-          upload: vi.fn().mockResolvedValue({ error: null }),
-        }),
-      },
-    } as never)
-
-    const { POST } = await import('@/app/api/invoices/send-email/route')
-    const req = new Request('http://localhost/api/invoices/send-email', {
-      method: 'POST',
-      body: JSON.stringify({ invoiceId: 'inv1', to: 'client@test.com', subject: 'Invoice #42' }),
-    })
-    const res = await POST(req as never)
-    const body = await res.json()
-    expect(body.success).toBe(true)
-    expect(incrementUsage).toHaveBeenCalledWith('user-1', 'email_send')
-  })
-})
-
-// ---------------------------------------------------------------------------
-// 41. invoices/send-reminder POST
-// ---------------------------------------------------------------------------
-
-describe('POST /api/invoices/send-reminder', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    vi.mocked(rateLimit).mockReturnValue({ success: true, remaining: 5 })
-  })
-
-  it('returns 429 when rate limited', async () => {
-    vi.mocked(rateLimit).mockReturnValue({ success: false, remaining: 0 })
-
-    const { POST } = await import('@/app/api/invoices/send-reminder/route')
-    const req = new Request('http://localhost/api/invoices/send-reminder', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    })
-    const res = await POST(req as never)
-    expect(res.status).toBe(429)
-  })
-
-  it('returns 401 when not authenticated', async () => {
-    const client = mockAuthClient(null)
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const { POST } = await import('@/app/api/invoices/send-reminder/route')
-    const req = new Request('http://localhost/api/invoices/send-reminder', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    })
-    const res = await POST(req as never)
-    expect(res.status).toBe(401)
-  })
-
-  it('returns 400 when required fields are missing', async () => {
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const { POST } = await import('@/app/api/invoices/send-reminder/route')
-    const req = new Request('http://localhost/api/invoices/send-reminder', {
-      method: 'POST',
-      body: JSON.stringify({ invoiceId: 'inv1' }),
-    })
-    const res = await POST(req as never)
-    expect(res.status).toBe(400)
-  })
-
-  it('returns 403 when email limit reached', async () => {
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-    vi.mocked(checkUsageLimit).mockResolvedValue({
-      allowed: false,
-      current: 5,
-      limit: 5,
-    } as never)
-
-    const { POST } = await import('@/app/api/invoices/send-reminder/route')
-    const req = new Request('http://localhost/api/invoices/send-reminder', {
-      method: 'POST',
-      body: JSON.stringify({ invoiceId: 'inv1', to: 'client@test.com', subject: 'Reminder' }),
-    })
-    const res = await POST(req as never)
-    expect(res.status).toBe(403)
-  })
-
-  it('returns 404 when invoice not found', async () => {
-    const client = mockAuthClient()
-    client.from.mockReturnValue(chainMock(null, { message: 'not found' }))
-    vi.mocked(createClient).mockResolvedValue(client as never)
-    vi.mocked(checkUsageLimit).mockResolvedValue({ allowed: true } as never)
-    vi.mocked(createAdminClient).mockReturnValue({ from: vi.fn() } as never)
-
-    const { POST } = await import('@/app/api/invoices/send-reminder/route')
-    const req = new Request('http://localhost/api/invoices/send-reminder', {
-      method: 'POST',
-      body: JSON.stringify({ invoiceId: 'inv1', to: 'client@test.com', subject: 'Reminder' }),
-    })
-    const res = await POST(req as never)
-    expect(res.status).toBe(404)
-  })
-
-  it('sends reminder on happy path', async () => {
-    const invoiceData = {
-      id: 'inv1',
-      invoice_number: 42,
-      invoice_date: '2026-01-01',
-      due_date: '2026-01-31',
-      subtotal: 1000,
-      vat_rate: 25,
-      vat_amount: 250,
-      total: 1250,
-      status: 'sent',
-      notes: null,
-      reverse_charge: false,
-      customer_vat_number: null,
-      reference_person_override: null,
-      currency: 'SEK',
-      client: {
-        name: 'Client A',
-        org_number: null,
-        address: null,
-        payment_terms: 30,
-        reference_person: null,
-        invoice_language: 'sv',
-      },
-    }
-
-    const companyData = {
-      company_name: 'Test AB',
-      org_number: '123',
-      address: 'Test St',
-      email: 'company@test.com',
-      phone: '123',
-      bank_account: '1234',
-    }
-
-    const client = mockAuthClient()
-    let callCount = 0
-    client.from.mockImplementation(() => {
-      callCount++
-      if (callCount === 1) return chainMock(invoiceData) // invoice
-      if (callCount === 2) return chainMock({ plan: 'free', status: 'active' }) // subscription
-      if (callCount === 3) return chainMock({ company_id: 'c1' }) // membership
-      if (callCount === 4) return chainMock(companyData) // company
-      if (callCount === 5) return chainMock([{ description: 'Service', amount: 1000, vat_rate: 25 }]) // lines
-      if (callCount === 6) return chainMock({ value: 'Amida' }) // branding
-      if (callCount === 7) return chainMock({ reminder_number: 0 }) // max reminder
-      return chainMock(null, null) // remaining (insert, etc.)
-    })
-    vi.mocked(createClient).mockResolvedValue(client as never)
-    vi.mocked(checkUsageLimit).mockResolvedValue({ allowed: true } as never)
-    vi.mocked(incrementUsage).mockResolvedValue(undefined)
-
-    let adminCallCount = 0
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockImplementation(() => {
-        adminCallCount++
-        if (adminCallCount === 1) {
-          // platform_config for resend keys
-          return chainMock([{ key: 'resend_api_key', value: 'test-key' }], null)
-        }
-        // existing pdf_url check, invoices update, etc.
-        return chainMock({ pdf_url: null }, null)
-      }),
-      storage: {
-        from: vi.fn().mockReturnValue({
-          upload: vi.fn().mockResolvedValue({ error: null }),
-        }),
-      },
-    } as never)
-
-    const { POST } = await import('@/app/api/invoices/send-reminder/route')
-    const req = new Request('http://localhost/api/invoices/send-reminder', {
-      method: 'POST',
-      body: JSON.stringify({
-        invoiceId: 'inv1',
-        to: 'client@test.com',
-        subject: 'Reminder: Invoice #42',
-        message: 'Please pay',
-      }),
-    })
-    const res = await POST(req as never)
-    const body = await res.json()
-    expect(body.success).toBe(true)
-    expect(body.reminderNumber).toBeDefined()
-    expect(incrementUsage).toHaveBeenCalledWith('user-1', 'email_send')
-  })
+for(const endpoint of ['send-email','send-reminder'])describe(endpoint,()=>{
+ let invoiceError=false,linesError=false,historyError=false
+ const from=vi.fn((table:string)=>{
+  if(table==='invoices')return chain({id:'invoice',invoice_number:42,status:'draft',total:1250,currency:'SEK',client:{name:'Client',invoice_language:'en'}},invoiceError?{message:'missing'}:null)
+  if(table==='company_members')return chain({company_id:'company'})
+  if(table==='companies')return chain({company_name:'Test AB'})
+  if(table==='invoice_lines')return chain([{description:'Service',amount:1000,vat_rate:25}],linesError?{message:'offline'}:null)
+  if(table==='invoice_reminders')return chain(null,historyError?{message:'offline'}:null)
+  if(table==='platform_config')return chain({value:'Amida'})
+  if(table==='invoice_gigs')return chain([])
+  throw new Error(table)
+ })
+ const auth={getUser:vi.fn()}
+ beforeEach(()=>{
+  vi.clearAllMocks();invoiceError=linesError=historyError=false
+  auth.getUser.mockResolvedValue({data:{user:{id:'actor',email:'actor@amida.example'}}})
+  vi.mocked(createClient).mockResolvedValue({auth,from} as never)
+  vi.mocked(createAdminClient).mockReturnValue({from:()=>chain([{key:'resend_api_key',value:'test-key'}])} as never)
+  vi.mocked(rateLimit).mockReturnValue({success:true} as never)
+  vi.mocked(checkUsageLimit).mockResolvedValue({allowed:true,current:0,limit:10})
+  vi.mocked(findMailRequest).mockResolvedValue(null)
+  vi.mocked(deliverMailRequest).mockResolvedValue({status:200,body:{success:true,archivePending:false}} as never)
+ })
+ async function post(extra:object={}){
+  const {POST}=endpoint==='send-email'?await import('@/app/api/invoices/send-email/route'):await import('@/app/api/invoices/send-reminder/route')
+  return POST(new Request('http://localhost/api/invoices/'+endpoint,{method:'POST',body:JSON.stringify({invoiceId:'invoice',requestId:id,to:'test@amida.example',subject:'Test',message:'Original',...extra})}) as never)
+ }
+ it('rejects unauthenticated callers',async()=>{auth.getUser.mockResolvedValue({data:{user:null}});expect((await post()).status).toBe(401);expect(deliverMailRequest).not.toHaveBeenCalled()})
+ it('rate limits before delivery',async()=>{vi.mocked(rateLimit).mockReturnValue({success:false} as never);expect((await post()).status).toBe(429);expect(deliverMailRequest).not.toHaveBeenCalled()})
+ it('rejects missing recipient',async()=>{expect((await post({to:''})).status).toBe(400);expect(deliverMailRequest).not.toHaveBeenCalled()})
+ it('rejects invalid stable identity',async()=>{expect((await post({requestId:'bad'})).status).toBe(400);expect(deliverMailRequest).not.toHaveBeenCalled()})
+ it.each([undefined,null,''])('rejects legacy identity %s without creating a send',async requestId=>{
+  const response=await post({requestId});expect(response.status).toBe(400)
+  expect(await response.json()).toMatchObject({notStarted:true,code:'CLIENT_UPDATE_REQUIRED'})
+  expect(findMailRequest).not.toHaveBeenCalled();expect(deliverMailRequest).not.toHaveBeenCalled();expect(generateInvoicePdf).not.toHaveBeenCalled()
+ })
+ it('checks caller invoice access',async()=>{invoiceError=true;expect((await post()).status).toBe(404);expect(findMailRequest).not.toHaveBeenCalled()})
+ it('blocks new sends over quota',async()=>{vi.mocked(checkUsageLimit).mockResolvedValue({allowed:false,current:10,limit:10});expect((await post()).status).toBe(403);expect(deliverMailRequest).not.toHaveBeenCalled()})
+ it('fails closed when previous request cannot be read',async()=>{vi.mocked(findMailRequest).mockRejectedValue(new Error('offline'));expect((await post()).status).toBe(500);expect(deliverMailRequest).not.toHaveBeenCalled()})
+ it('does not send partial invoice when lines cannot be loaded',async()=>{linesError=true;expect((await post()).status).toBe(503);expect(deliverMailRequest).not.toHaveBeenCalled()})
+ it('recovers original payload without rebuilding PDF or checking quota again',async()=>{
+  vi.mocked(findMailRequest).mockResolvedValue({inputHash:mailInputHash('test@amida.example','Test','Original')})
+  expect((await post()).status).toBe(200)
+  expect(generateInvoicePdf).not.toHaveBeenCalled();expect(checkUsageLimit).not.toHaveBeenCalled()
+  expect(deliverMailRequest).toHaveBeenCalledWith(expect.objectContaining({id,payload:null,userId:'actor'}))
+ })
+ it('rejects changed contents under the same identity',async()=>{
+  vi.mocked(findMailRequest).mockResolvedValue({inputHash:'different'})
+  expect((await post()).status).toBe(409);expect(deliverMailRequest).not.toHaveBeenCalled()
+ })
+ it('explicit resume uses stored contents',async()=>{
+  vi.mocked(findMailRequest).mockResolvedValue({inputHash:'saved-hash'})
+  expect((await post({resume:true})).status).toBe(200)
+  expect(deliverMailRequest).toHaveBeenCalledWith(expect.objectContaining({inputHash:'saved-hash',payload:null}))
+ })
+ it('missing resume never creates a new send',async()=>{expect((await post({resume:true})).status).toBe(404);expect(deliverMailRequest).not.toHaveBeenCalled()})
+ it('stores exact PDF bytes in snapshot',async()=>{
+  expect((await post()).status).toBe(200)
+  const data=vi.mocked(deliverMailRequest).mock.calls[0][0]
+  expect(data.id).toBe(id);expect(data.payload?.text).toBe('Original')
+  expect(Buffer.from(data.payload!.attachments[0].content,'base64').toString()).toBe('original PDF bytes')
+ })
+ it('preserves uncertainty response instead of false success',async()=>{
+  vi.mocked(deliverMailRequest).mockResolvedValue({status:502,body:{success:false,deliveryUnknown:true}} as never)
+  const response=await post();expect(response.status).toBe(502);expect((await response.json()).deliveryUnknown).toBe(true)
+ })
+ if(endpoint==='send-email')it('rejects unauthorized external attachment',async()=>{expect((await post({attachmentUrls:['https://outside.example/file']})).status).toBe(500);expect(deliverMailRequest).not.toHaveBeenCalled()})
+ else it('does not send when reminder history cannot be read',async()=>{historyError=true;expect((await post()).status).toBe(503);expect(deliverMailRequest).not.toHaveBeenCalled()})
 })

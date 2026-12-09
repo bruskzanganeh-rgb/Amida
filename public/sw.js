@@ -1,4 +1,4 @@
-const CACHE_NAME = 'amida-offline-v1'
+const CACHE_NAME = 'amida-offline-v2'
 const OFFLINE_URL = '/offline'
 
 self.addEventListener('install', (event) => {
@@ -11,7 +11,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith('amida-offline-') && k !== CACHE_NAME).map((k) => caches.delete(k)))
     )
   )
   self.clients.claim()

@@ -1,6 +1,8 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { applePurchaseOutcome, purchaseApplePlan } from '@/lib/apple-purchase'
+
+import { useState, useEffect, useRef } from 'react'
 import { useTranslations } from 'next-intl'
 import { createClient } from '@/lib/supabase/client'
 import { readJsonSafe } from '@/lib/http'
@@ -32,7 +34,10 @@ import {
 import { useLocale } from 'next-intl'
 import { toast } from 'sonner'
 import { COUNTRY_CONFIGS, getCountryConfig } from '@/lib/country-config'
+import { useApplePrices } from '@/lib/hooks/use-apple-prices'
 import { isNative } from '@/lib/capacitor'
+import styles from './onboarding.module.css'
+import { notifyAccountDataChanged } from '@/lib/account-data-events'
 
 type GigTypeLocal = {
   tempId: string
@@ -88,14 +93,30 @@ export default function OnboardingPage() {
   const locale = useLocale()
 
   const [step, setStep] = useState(0)
+  const stepTop = useRef<HTMLDivElement>(null)
+  const completing = useRef(false)
   const [saving, setSaving] = useState(false)
+  const [initialLoad, setInitialLoad] = useState<'loading' | 'error' | 'ready'>('loading')
+  const loadAttempt = useRef(0)
   const [completed, setCompleted] = useState(false)
+  const [alreadyCompleted, setAlreadyCompleted] = useState(false)
   const [calendarUrl, setCalendarUrl] = useState('')
   const [calendarCopied, setCalendarCopied] = useState(false)
+  const [completionPlan, setCompletionPlan] = useState<'free' | 'pro' | 'team' | null>(null)
+  const nativeOffer = isNative() && completionPlan === 'free'
+  const apple = useApplePrices(nativeOffer)
+  const appleMonthly = apple.prices?.amida_pro_monthly
+
+  const [completionInfoError, setCompletionInfoError] = useState(false)
+  const [completionInfoLoading, setCompletionInfoLoading] = useState(false)
+  const [hasHadSubscription, setHasHadSubscription] = useState(false)
+  const completionAttempt = useRef(0)
   const [upgrading, setUpgrading] = useState(false)
   const tSub = useTranslations('subscription')
   const router = useRouter()
   const supabase = createClient()
+
+  useEffect(() => { stepTop.current?.scrollIntoView({ block: 'start', behavior: 'instant' }) }, [step, completed])
 
   const STEPS = [
     { label: t('languageAndCountry'), icon: Globe },
@@ -134,51 +155,47 @@ export default function OnboardingPage() {
   const [newPositionName, setNewPositionName] = useState('')
 
   useEffect(() => {
-    loadData()
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only: loads initial onboarding data
+    void loadData()
+    return () => { loadAttempt.current += 1 }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one initial snapshot; language changes preserve the draft
   }, [])
 
   async function loadData() {
-    // Pre-fill name from user_metadata (set by admin when creating user)
-    const {
-      data: { user },
-    } = await supabase.auth.getUser()
-    if (user?.user_metadata?.full_name && !fullName) {
-      setFullName(user.user_metadata.full_name)
-    }
-
-    // Load company settings (pre-filled from signup)
-    const { data: settings } = await supabase
-      .from('company_settings')
-      .select('company_name, org_number, address, email, phone, bank_account, country_code, instruments_text')
-      .limit(1)
-      .single()
-
-    if (settings) {
-      setCompanyName(settings.company_name || '')
-      setOrgNumber(settings.org_number || '')
-      setAddress(settings.address || '')
-      setEmail(settings.email || '')
-      if (settings.country_code) setCountryCode(settings.country_code)
-      setInstrumentsText(settings.instruments_text || '')
-    }
-
-    // Load categories catalog
-    const { data: cats } = await supabase
-      .from('instrument_categories')
-      .select('id, name, sort_order')
-      .order('sort_order')
-    if (cats) {
-      const { data: enData } = await supabase.from('instrument_categories').select('id, name_en')
-      const enMap = new Map<string, string | null>()
-      if (enData) for (const r of enData) enMap.set(r.id, r.name_en)
-      setAllCategories(cats.map((c) => ({ ...c, name_en: enMap.get(c.id) || null })))
-    }
-
-    // Load existing user_categories
-    const { data: userCats } = await supabase.from('user_categories').select('category_id')
-    if (userCats && userCats.length > 0) {
-      setSelectedCategoryIds(new Set(userCats.map((uc) => uc.category_id)))
+    const attempt = ++loadAttempt.current
+    setInitialLoad('loading')
+    try {
+      const { data: { user }, error: authError } = await supabase.auth.getUser()
+      if (authError || !user) throw new Error('Account unavailable')
+      const [settingsResult, categoriesResult, selectedResult] = await Promise.all([
+        supabase.from('company_settings')
+          .select('company_name, org_number, address, email, phone, bank_account, country_code, instruments_text, onboarding_completed')
+          .eq('user_id', user.id).maybeSingle(),
+        supabase.from('instrument_categories').select('id, name, name_en, sort_order').order('sort_order'),
+        supabase.from('user_categories').select('category_id').eq('user_id', user.id),
+      ])
+      if (settingsResult.error || categoriesResult.error || selectedResult.error ||
+          !categoriesResult.data || !selectedResult.data) throw new Error('Setup unavailable')
+      if (attempt !== loadAttempt.current) return
+      // Apply one confirmed snapshot before exposing editable fields.
+      const settings = settingsResult.data
+      if (settings?.onboarding_completed) {
+        setAlreadyCompleted(true)
+        setCompleted(true)
+        setInitialLoad('ready')
+        return
+      }
+      setFullName(user.user_metadata?.full_name || '')
+      setCompanyName(settings?.company_name || '')
+      setOrgNumber(settings?.org_number || '')
+      setAddress(settings?.address || '')
+      setEmail(settings?.email || '')
+      setCountryCode(settings?.country_code || 'SE')
+      setInstrumentsText(settings?.instruments_text || '')
+      setAllCategories(categoriesResult.data)
+      setSelectedCategoryIds(new Set(selectedResult.data.map(c => c.category_id)))
+      setInitialLoad('ready')
+    } catch {
+      if (attempt === loadAttempt.current) setInitialLoad('error')
     }
   }
 
@@ -251,6 +268,8 @@ export default function OnboardingPage() {
   )
 
   async function handleComplete() {
+    if (completing.current) return
+    completing.current = true
     setSaving(true)
     try {
       const res = await fetch('/api/onboarding/complete', {
@@ -283,34 +302,88 @@ export default function OnboardingPage() {
         }),
       })
 
-      if (!res.ok) {
-        const data = await readJsonSafe<{ error?: string }>(res)
-        throw new Error(data?.error || tToast('onboardingSaveError'))
+      const result = await readJsonSafe<{ ok?: boolean; error?: string; code?: string }>(res)
+      if (res.status === 409 && result?.code === 'already_completed') {
+        setAlreadyCompleted(true)
+        setCompleted(true)
+        notifyAccountDataChanged()
+        return
+      }
+      if (!res.ok || result?.ok !== true) {
+        throw new Error(result?.error || tToast('onboardingSaveError'))
       }
 
-      // Fetch calendar token to build URL
-      const { data: settingsData } = await supabase.from('company_settings').select('calendar_token').limit(1).single()
-      const {
-        data: { user: currentUser },
-      } = await supabase.auth.getUser()
 
-      if (settingsData?.calendar_token && currentUser) {
-        setCalendarUrl(
-          `${window.location.origin}/api/calendar/feed?user=${currentUser.id}&token=${settingsData.calendar_token}`,
-        )
-      }
-
+      notifyAccountDataChanged()
       setCompleted(true)
     } catch (err: unknown) {
       toast.error(err instanceof Error ? err.message : tToast('onboardingCompleteError'))
     } finally {
+      completing.current = false
       setSaving(false)
     }
   }
 
+  async function loadCompletionInfo() {
+    const attempt = ++completionAttempt.current
+    setCompletionInfoLoading(true)
+    setCompletionInfoError(false)
+    // These optional details cannot reverse a confirmed setup save.
+    const results = await Promise.allSettled([
+      (async () => {
+        const response = await fetch('/api/subscription')
+        const data = await readJsonSafe<{plan?: string; subscription?: {stripe_subscription_id?: string | null; status?: string} | null}>(response)
+        if (!response.ok || !data || !['free', 'pro', 'team'].includes(data.plan || '')) throw new Error('Plan unavailable')
+        if (attempt === completionAttempt.current) {
+          setCompletionPlan(data.plan as 'free' | 'pro' | 'team')
+          setHasHadSubscription(!!(data.subscription?.stripe_subscription_id || data.subscription?.status === 'canceled'))
+        }
+      })(),
+      (async () => {
+        const {data: {user}, error: authError} = await supabase.auth.getUser()
+        if (authError || !user) throw new Error('Account unavailable')
+        const {data, error} = await supabase.from('company_settings').select('calendar_token').eq('user_id', user.id).single()
+        if (error || !data?.calendar_token) throw new Error('Calendar unavailable')
+        if (attempt === completionAttempt.current) setCalendarUrl(`${window.location.origin}/api/calendar/feed?user=${user.id}&token=${data.calendar_token}`)
+      })(),
+    ])
+    if (attempt !== completionAttempt.current) return
+    if (results[0].status === 'fulfilled') notifyAccountDataChanged()
+    setCompletionInfoError(results.some(result => result.status === 'rejected'))
+    setCompletionInfoLoading(false)
+  }
+
+  useEffect(() => {
+    if (completed) void loadCompletionInfo()
+    return () => { completionAttempt.current += 1 }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- completion details have an independent retry
+  }, [completed])
+
+  if (initialLoad !== 'ready') {
+    return (
+      <div className={`${styles.page} min-h-screen p-4 md:p-8`}>
+        <Card className="max-w-2xl mx-auto">
+          <CardHeader><CardTitle>{t('welcome')}</CardTitle></CardHeader>
+          <CardContent>
+            {initialLoad === 'loading' ? (
+              <p role="status" className="flex items-center gap-2 text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />{tc('loading')}
+              </p>
+            ) : (
+              <div className="space-y-4">
+                <p role="alert">{t('initialLoadError')}</p>
+                <Button style={{ minHeight: 44 }} onClick={() => void loadData()}>{tc('retry')}</Button>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
   return (
-    <div className="min-h-screen bg-gradient-to-br from-gray-50 to-gray-100 dark:from-gray-950 dark:to-gray-900 p-4 md:p-8">
-      <div className="max-w-2xl mx-auto">
+    <div className={`${styles.page} min-h-screen bg-gradient-to-br from-gray-50 to-gray-100 dark:from-gray-950 dark:to-gray-900 p-4 md:p-8`}>
+      <div ref={stepTop} data-onboarding-top className="max-w-2xl mx-auto">
         {/* Header */}
         {!completed && (
           <div className="text-center mb-8">
@@ -331,12 +404,20 @@ export default function OnboardingPage() {
                   <PartyPopper className="h-7 w-7 text-green-600 dark:text-green-400" />
                 </div>
                 <CardTitle className="text-xl">{t('allDone')}</CardTitle>
-                <CardDescription>{t('allDoneDesc')}</CardDescription>
+                <CardDescription>{t(alreadyCompleted ? 'alreadyCompletedDescription' : 'allDoneDesc')}</CardDescription>
               </CardHeader>
             </Card>
 
-            {/* Upgrade CTA */}
-            <Card className="border-primary/20 bg-primary/5">
+            {completionInfoError && (
+              <Card><CardContent className="pt-6 space-y-3">
+                <p role="alert">{t('completionInfoError')}</p>
+                <Button variant="outline" disabled={completionInfoLoading} onClick={() => void loadCompletionInfo()}>{tc('retry')}</Button>
+              </CardContent></Card>
+            )}
+            {completionInfoLoading && <p role="status">{tc('loading')}</p>}
+
+            {/* Only a verified Free plan gets the upgrade offer. */}
+            {completionPlan === 'free' && <Card className="border-primary/20 bg-primary/5">
               <CardContent className="pt-6">
                 <div className="flex items-center gap-2 mb-4">
                   <Star className="h-5 w-5 text-primary" />
@@ -360,19 +441,24 @@ export default function OnboardingPage() {
                     {tSub('proFeature4')}
                   </li>
                 </ul>
+                {nativeOffer && <p className="mb-3 text-sm">
+                  {appleMonthly ? `${appleMonthly.display} ${tSub('perMonth')}` : apple.prices ? tSub('priceUnavailable') : tc('loading')}
+                </p>}
+                {nativeOffer && apple.prices && !appleMonthly && <Button variant="outline" onClick={apple.retry}>{tSub('retryPrices')}</Button>}
                 <Button
                   className="w-full"
-                  disabled={upgrading}
+                  disabled={upgrading || (nativeOffer && !appleMonthly)}
                   onClick={async () => {
                     if (isNative()) {
                       setUpgrading(true)
                       try {
-                        const { NativePurchases } = await import('@capgo/native-purchases')
-                        await NativePurchases.purchaseProduct({ productIdentifier: 'amida_pro_monthly' })
+                        await purchaseApplePlan('amida_pro_monthly')
                         router.push('/dashboard')
                         router.refresh()
-                      } catch {
-                        toast.error(tToast('checkoutError'))
+                      } catch (error) {
+                        const outcome = applePurchaseOutcome(error)
+                        if (outcome === 'pending') toast.info(tSub('appleApprovalPending'))
+                        if (outcome === 'error') toast.error(error instanceof Error ? error.message : tToast('checkoutError'))
                       } finally {
                         setUpgrading(false)
                       }
@@ -385,6 +471,7 @@ export default function OnboardingPage() {
                           body: JSON.stringify({
                             priceId: process.env.NEXT_PUBLIC_STRIPE_PRO_MONTHLY_PRICE_ID || '',
                             plan: 'pro',
+                            trial: !hasHadSubscription,
                           }),
                         })
                         const data = await readJsonSafe<{ url?: string; error?: string }>(res)
@@ -401,10 +488,10 @@ export default function OnboardingPage() {
                   }}
                 >
                   {upgrading && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-                  {tSub('tryProFree')}
+                  {nativeOffer ? tSub('reviewAppleOffer') : hasHadSubscription ? tSub('upgradeToPro') : tSub('tryProFree')}
                 </Button>
               </CardContent>
-            </Card>
+            </Card>}
 
             {/* Calendar URL */}
             {calendarUrl && (
@@ -435,6 +522,8 @@ export default function OnboardingPage() {
               </Card>
             )}
 
+            {alreadyCompleted && <Button variant="outline" className="w-full" onClick={() => router.push('/settings')}>{t('editSavedDetails')}</Button>}
+
             {/* Continue with Free */}
             <Button
               variant="ghost"
@@ -445,7 +534,7 @@ export default function OnboardingPage() {
                 router.refresh()
               }}
             >
-              {t('continueWithFree')}
+              {completionPlan === 'free' ? t('continueWithFree') : t('goToDashboard')}
               <ChevronRight className="h-4 w-4 ml-1" />
             </Button>
           </div>
@@ -501,7 +590,7 @@ export default function OnboardingPage() {
                         onClick={() => {
                           if (lang.value !== locale) {
                             document.cookie = `NEXT_LOCALE=${lang.value};path=/;max-age=${60 * 60 * 24 * 365}`
-                            window.location.reload()
+                            router.refresh()
                           }
                         }}
                         className={`flex flex-col items-center gap-2 p-4 rounded-lg border-2 text-base font-medium transition-colors ${
@@ -693,6 +782,7 @@ export default function OnboardingPage() {
                           variant="ghost"
                           size="sm"
                           onClick={() => removeGigType(type.tempId)}
+                          aria-label={`${tc('remove')}: ${type.name}`}
                           className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive"
                         >
                           <X className="h-3.5 w-3.5" />
@@ -720,20 +810,22 @@ export default function OnboardingPage() {
                       </div>
                     </div>
                   )}
-                  <div className="flex gap-2">
+                  <div className={styles.typeForm}>
                     <Input
                       value={newGigTypeName}
                       onChange={(e) => setNewGigTypeName(e.target.value)}
                       placeholder={t('newGigTypePlaceholder')}
                       onKeyDown={(e) => e.key === 'Enter' && addGigType()}
-                      className="flex-1"
+                      className={styles.typeName}
+                      aria-label={t('gigTypes')}
                     />
-                    <div className="relative w-20">
+                    <div className="relative min-w-0">
                       <Input
                         type="number"
                         value={newGigTypeVat}
                         onChange={(e) => setNewGigTypeVat(e.target.value)}
                         placeholder={t('vat')}
+                        aria-label={t('vat')}
                         onKeyDown={(e) => e.key === 'Enter' && addGigType()}
                         className="pr-6"
                       />
@@ -770,6 +862,7 @@ export default function OnboardingPage() {
                           variant="ghost"
                           size="sm"
                           onClick={() => removePosition(pos.tempId)}
+                          aria-label={`${tc('remove')}: ${pos.name}`}
                           className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive"
                         >
                           <X className="h-3.5 w-3.5" />

@@ -1,5 +1,6 @@
 'use client'
 
+import { PlanStatus } from '@/components/subscription/plan-status'
 import { useTranslations } from 'next-intl'
 import { useSubscription } from '@/lib/hooks/use-subscription'
 import Link from 'next/link'
@@ -11,16 +12,16 @@ function UsageBar({ label, current, limit, unit }: { label: string; current: num
 
   return (
     <div className="flex-1 min-w-0">
-      <div className="flex items-baseline justify-between mb-1">
-        <span className="text-[11px] text-muted-foreground truncate">{label}</span>
-        <span className="text-[11px] font-medium tabular-nums ml-2 shrink-0">
-          {unit ? `${current} ${unit}` : current}/{unit ? `${limit} ${unit}` : limit}
+      <div className="flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:justify-between mb-1">
+        <span className="text-[11px] text-muted-foreground">{label}</span>
+        <span className="text-[11px] font-medium tabular-nums shrink-0">
+          {unit ? `${current} ${unit}` : current}/{unit ? `${limit} ${unit}` : Number.isFinite(limit) ? limit : '∞'}
         </span>
       </div>
       <div className="h-1.5 rounded-full bg-muted overflow-hidden">
         <div
           className={`h-full rounded-full transition-all duration-500 ${color}`}
-          style={{ width: `${Math.max(ratio * 100, 2)}%` }}
+          style={{ width: `${ratio * 100}%` }}
         />
       </div>
     </div>
@@ -28,16 +29,17 @@ function UsageBar({ label, current, limit, unit }: { label: string; current: num
 }
 
 export function UsageSummary() {
-  const { plan, usage, limits, storageQuota, loading } = useSubscription()
+  const { plan, usage, limits, storageQuota, loading, loadError, refresh } = useSubscription()
   const t = useTranslations('subscription')
 
-  if (loading || plan !== 'free') return null
+  if (loading || loadError) return <PlanStatus error={loadError} retry={refresh} />
+  if (plan !== 'free') return null
 
   const storageMb = storageQuota ? Math.round(storageQuota.usedBytes / (1024 * 1024)) : 0
   const storageLimitMb = storageQuota ? Math.round(storageQuota.limitBytes / (1024 * 1024)) : 50
 
-  const invoiceLimit = limits.invoices === Infinity ? 0 : limits.invoices
-  const scanLimit = limits.receiptScans === Infinity ? 0 : limits.receiptScans
+  const invoiceLimit = limits.invoices
+  const scanLimit = limits.receiptScans
 
   const invoiceRatio = invoiceLimit > 0 ? (usage?.invoice_count || 0) / invoiceLimit : 0
   const scanRatio = scanLimit > 0 ? (usage?.receipt_scan_count || 0) / scanLimit : 0
@@ -56,7 +58,7 @@ export function UsageSummary() {
           <ArrowRight className="h-3 w-3" />
         </span>
       </div>
-      <div className="flex gap-4">
+      <div className="grid grid-cols-3 gap-3">
         <UsageBar label={t('invoicesUsage')} current={usage?.invoice_count || 0} limit={invoiceLimit} />
         <UsageBar label={t('receiptScans')} current={usage?.receipt_scan_count || 0} limit={scanLimit} />
         <UsageBar label={t('storage')} current={storageMb} limit={storageLimitMb} unit="MB" />

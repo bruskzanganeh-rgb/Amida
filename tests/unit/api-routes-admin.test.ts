@@ -91,23 +91,7 @@ describe('GET /api/admin/stats', () => {
     const supabase = {
       from: vi.fn().mockImplementation((table: string) => {
         if (table === 'subscriptions') {
-          // The route calls .select('*', { count: 'exact', head: true }) for count
-          // and .select('stripe_price_id').eq('plan', 'pro').eq('status', 'active') for pro subs
-          const countResult = { count: 5 }
-          const proResult = { data: [{ stripe_price_id: 'price_pro' }] }
-          return {
-            select: vi.fn().mockImplementation((_cols: string, opts?: Record<string, unknown>) => {
-              if (opts?.head) return countResult
-              // Pro subs query
-              return {
-                eq: vi.fn().mockReturnValue({
-                  eq: vi.fn().mockReturnValue({
-                    then: (resolve: (v: unknown) => void) => resolve(proResult),
-                  }),
-                }),
-              }
-            }),
-          }
+          return chainMock([{ plan: 'free', status: 'active' }])
         }
         if (table === 'sponsor_impressions') {
           // Returns a thenable chain
@@ -255,6 +239,7 @@ describe('POST /api/admin/users', () => {
     } as never)
 
     const supabase = {
+      rpc: vi.fn().mockResolvedValue({ data: true, error: null }),
       from: vi.fn().mockReturnValue({
         insert: vi.fn().mockResolvedValue({ error: null }),
       }),
@@ -278,6 +263,7 @@ describe('POST /api/admin/users', () => {
     const res = await POST(req)
     const body = await res.json()
     expect(body.success).toBe(true)
+    expect(supabase.rpc).toHaveBeenCalledWith('complete_admin_user_setup', expect.objectContaining({ p_user_id: 'new-user' }))
     expect(body.userId).toBe('new-user')
   })
 })
@@ -345,6 +331,21 @@ describe('PUT /api/admin/config', () => {
     })
     const res = await PUT(req)
     expect(res.status).toBe(400)
+  })
+
+  it('keeps earlier settings untouched when a later entry is invalid', async () => {
+    const from = vi.fn()
+    mockAdminAuth({ from })
+    vi.mocked(configSchema.safeParse)
+      .mockReturnValueOnce({ success: true, data: { key: 'first', value: '1' } } as never)
+      .mockReturnValueOnce({ success: false, error: { issues: [{ message: 'Invalid setting' }] } } as never)
+    const { PUT } = await import('@/app/api/admin/config/route')
+    const response = await PUT(new Request('http://localhost/api/admin/config', {
+      method: 'PUT',
+      body: JSON.stringify([{ key: 'first', value: '1' }, { key: 'second', value: null }]),
+    }))
+    expect(response.status).toBe(400)
+    expect(from).not.toHaveBeenCalled()
   })
 
   it('upserts config on happy path', async () => {

@@ -1,4 +1,8 @@
-import { NextRequest } from 'next/server'
+import { confirmReceiptReplacement } from '@/lib/expenses/confirm-receipt-replacement'
+import { runAccountExternalOperation } from '@/lib/account-external-operation'
+import { retryReceiptCleanup } from '@/lib/expenses/retry-receipt-cleanup'
+import { retireReceiptFile } from '@/lib/expenses/retire-receipt-file'
+import { NextRequest, NextResponse } from 'next/server'
 import { validateApiKey, requireScope } from '@/lib/api-auth'
 import { apiSuccess, apiError } from '@/lib/api-response'
 import { rateLimit, rateLimitResponse } from '@/lib/rate-limit'
@@ -123,7 +127,7 @@ export async function POST(request: NextRequest, { params }: Params) {
     }
 
     // Check storage quota
-    const quota = await checkStorageQuota(auth.userId)
+    const quota = await checkStorageQuota(auth.userId, fileBuffer.byteLength)
     if (!quota.allowed) {
       return apiError('Storage quota exceeded. Upgrade your plan for more storage.', 403)
     }
@@ -131,45 +135,57 @@ export async function POST(request: NextRequest, { params }: Params) {
     // Verify ownership
     const { data: expense, error: fetchError } = await supabase
       .from('expenses')
-      .select('attachment_url, date')
+      .select('attachment_url, date, company_id')
       .eq('id', id)
       .eq('user_id', auth.userId)
       .single()
 
     if (fetchError || !expense) return apiError('Expense not found', 404)
 
-    // Remove old file if exists
-    if (expense.attachment_url) {
-      const oldPath = extractFilePath(expense.attachment_url)
-      if (oldPath) await supabase.storage.from('expenses').remove([oldPath])
-    }
+    if (!expense.company_id) return apiError('Could not verify receipt company',503)
+    const companyId=expense.company_id
 
     // Upload new file
     const fileName = `${Date.now()}-${Math.random().toString(36).substring(7)}.${fileExt}`
     const year = yearFromDateString(expense.date)
     const filePath = `receipts/${year}/${fileName}`
 
-    const { error: uploadError } = await supabase.storage
+    return await runAccountExternalOperation<NextResponse>(supabase, auth.userId, 'storage', async ({reserveStorage,recordFile,confirmReceiptUpload}) => {
+    if (!(await reserveStorage(fileBuffer.length,quota.limitBytes))) return {value:apiError('Storage quota exceeded. Upgrade your plan for more storage.',403),confirmed:true}
+    await recordFile(companyId,'expenses',filePath)
+    const { error: uploadError } = await Promise.resolve(supabase.storage
       .from('expenses')
-      .upload(filePath, fileBuffer, { contentType: fileType, upsert: false })
+      .upload(filePath, fileBuffer, { contentType: fileType, upsert: false })).catch(() => ({error:{message:'Upload response unavailable'}}))
 
-    if (uploadError) return apiError('Could not upload file', 500)
+    if (uploadError) return {value:NextResponse.json({success:false,error:'Could not confirm receipt upload. Check the expense before retrying.',saveUncertain:true},{status:502}),confirmed:false}
 
+    await confirmReceiptUpload()
     const { data: urlData } = supabase.storage.from('expenses').getPublicUrl(filePath)
 
-    const { error: updateError } = await supabase
+    let update = supabase
       .from('expenses')
       .update({ attachment_url: urlData.publicUrl, file_size: fileBuffer.length })
       .eq('id', id)
       .eq('user_id', auth.userId)
 
-    if (updateError) return apiError('Could not update expense', 500)
+    // Do not overwrite another replacement/detach that happened during upload.
+    update = expense.attachment_url === null
+      ? update.is('attachment_url', null)
+      : update.eq('attachment_url', expense.attachment_url)
+    const { data: updatedExpense, error: updateError } = await Promise.resolve(update.select('id').single()).catch(() => ({data:null,error:{message:'Save response unavailable'}}))
 
-    const { data: signedData } = await supabase.storage.from('expenses').createSignedUrl(filePath, 3600)
+    if ((updateError || !updatedExpense) && !(await confirmReceiptReplacement(supabase, {expenseId:id,userId:auth.userId,companyId,url:urlData.publicUrl,bytes:fileBuffer.length}))) return {value:NextResponse.json({success:false,error:'Could not confirm receipt replacement. Check the expense before retrying.',saveUncertain:true},{status:503}),confirmed:false}
 
-    return apiSuccess({
+    const cleanup = await retireReceiptFile(supabase, expense.attachment_url, process.env.NEXT_PUBLIC_SUPABASE_URL!)
+    await retryReceiptCleanup(supabase, auth.userId, process.env.NEXT_PUBLIC_SUPABASE_URL!, expense.attachment_url)
+
+    const { data: signedData } = await Promise.resolve(supabase.storage.from('expenses').createSignedUrl(filePath, 3600)).catch(() => ({data:null}))
+
+    return {value:apiSuccess({
       url: signedData?.signedUrl || urlData.publicUrl,
+      cleanupPending: cleanup === 'pending',
       expires_at: new Date(Date.now() + 3600 * 1000).toISOString(),
+    }),confirmed:true}
     })
   } catch (error) {
     console.error('[API v1] POST receipt error:', error)
@@ -202,18 +218,19 @@ export async function DELETE(request: NextRequest, { params }: Params) {
     if (fetchError || !expense) return apiError('Expense not found', 404)
     if (!expense.attachment_url) return apiError('No receipt to delete', 404)
 
-    const filePath = extractFilePath(expense.attachment_url)
-    if (filePath) await supabase.storage.from('expenses').remove([filePath])
-
-    const { error: updateError } = await supabase
+    const { data: updatedExpense, error: updateError } = await supabase
       .from('expenses')
-      .update({ attachment_url: null })
+      .update({ attachment_url: null, file_size: null })
       .eq('id', id)
       .eq('user_id', auth.userId)
+      .eq('attachment_url', expense.attachment_url).select('id').single()
 
-    if (updateError) return apiError('Could not update expense', 500)
+    if (updateError || !updatedExpense) return apiError('Could not update expense', 500)
 
-    return apiSuccess({ deleted: true })
+    const cleanup = await retireReceiptFile(supabase, expense.attachment_url, process.env.NEXT_PUBLIC_SUPABASE_URL!)
+    await retryReceiptCleanup(supabase, auth.userId, process.env.NEXT_PUBLIC_SUPABASE_URL!, expense.attachment_url)
+
+    return apiSuccess({ deleted: true, cleanupPending: cleanup === 'pending' })
   } catch (error) {
     console.error('[API v1] DELETE receipt error:', error)
     return apiError('Failed to delete receipt', 500)

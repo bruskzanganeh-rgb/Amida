@@ -1,3 +1,4 @@
+import { fetchProviderRate, rateLookupDate } from './provider'
 import { createClient } from '@/lib/supabase/client'
 
 export type SupportedCurrency = 'SEK' | 'EUR' | 'USD' | 'DKK' | 'NOK' | 'GBP' | 'CHF' | 'CZK' | 'PLN' | 'BRL'
@@ -56,32 +57,10 @@ async function fetchRateFromAPI(from: SupportedCurrency, to: SupportedCurrency, 
   }
 
   const data = await response.json()
-  if (typeof data.rate !== 'number') {
+  if (typeof data.rate !== 'number' || !Number.isFinite(data.rate) || data.rate <= 0) {
     throw new Error('Invalid exchange rate response')
   }
   return data.rate
-}
-
-/**
- * Direct Frankfurter fetch for server-side usage (API routes, server components).
- * Bypasses the /api proxy since we're already on the server.
- */
-async function fetchRateFromFrankfurter(from: SupportedCurrency, to: SupportedCurrency, date: string): Promise<number> {
-  if (from === to) return 1.0
-
-  const url = `https://api.frankfurter.dev/v1/${date}?from=${from}&to=${to}`
-  const response = await fetch(url)
-
-  if (!response.ok) {
-    throw new Error(`Failed to fetch exchange rate: ${response.statusText}`)
-  }
-
-  const data = await response.json()
-  const rate = data?.rates?.[to]
-  if (typeof rate !== 'number' || !isFinite(rate)) {
-    throw new Error(`Invalid exchange rate response for ${from}→${to}`)
-  }
-  return rate
 }
 
 /**
@@ -91,6 +70,7 @@ async function fetchRateFromFrankfurter(from: SupportedCurrency, to: SupportedCu
  * 3. Return rate
  */
 export async function getRate(from: SupportedCurrency, to: SupportedCurrency, date: string): Promise<number> {
+  date = rateLookupDate(date)
   if (from === to) return 1.0
 
   const supabase = createClient()
@@ -101,42 +81,32 @@ export async function getRate(from: SupportedCurrency, to: SupportedCurrency, da
     .select('rate')
     .eq('base_currency', from)
     .eq('target_currency', to)
+    .eq('source', 'frankfurter_verified_v1')
     .eq('date', date)
     .single()
 
-  if (cached) return Number(cached.rate)
+  if (cached && Number.isFinite(Number(cached.rate)) && Number(cached.rate) > 0) return Number(cached.rate)
 
   // Fetch from API
   try {
     const rate = await fetchRateFromAPI(from, to, date)
 
-    // Cache it
-    await supabase.from('exchange_rates').upsert(
-      {
-        base_currency: from,
-        target_currency: to,
-        rate,
-        date,
-        source: 'ecb',
-      },
-      { onConflict: 'base_currency,target_currency,date' },
-    )
-
+    // The authenticated server proxy owns cache writes.
     return rate
   } catch (error) {
     console.error('Failed to fetch exchange rate:', error)
-    // Fallback: try to find the closest available rate
+    // Re-read only the requested date: the proxy may have cached it before
+    // its response failed. Never substitute an older day silently.
     const { data: fallback } = await supabase
       .from('exchange_rates')
       .select('rate')
       .eq('base_currency', from)
       .eq('target_currency', to)
-      .lte('date', date)
-      .order('date', { ascending: false })
-      .limit(1)
+      .eq('source', 'frankfurter_verified_v1')
+      .eq('date', date)
       .single()
 
-    if (fallback) return Number(fallback.rate)
+    if (fallback && Number.isFinite(Number(fallback.rate)) && Number(fallback.rate) > 0) return Number(fallback.rate)
 
     throw new Error(`No exchange rate available for ${from}→${to} on ${date}`)
   }
@@ -151,7 +121,9 @@ export async function convert(
   to: SupportedCurrency,
   date: string,
 ): Promise<{ converted: number; rate: number }> {
+  if (!Number.isFinite(amount)) throw new Error('Invalid conversion amount')
   const rate = await getRate(from, to, date)
+  if (!Number.isFinite(amount * rate)) throw new Error('Invalid converted amount')
   return {
     converted: Math.round(amount * rate * 100) / 100,
     rate,
@@ -160,11 +132,11 @@ export async function convert(
 
 /**
  * Server-side rate fetching (for API routes).
- * Uses service-level Supabase client.
+ * Uses the same provider/date lookup as the authenticated browser proxy.
  */
 export async function getRateServer(from: SupportedCurrency, to: SupportedCurrency, date: string): Promise<number> {
   if (from === to) return 1.0
 
   // For server routes, hit Frankfurter directly (no proxy needed, no client CSP)
-  return fetchRateFromFrankfurter(from, to, date)
+  return fetchProviderRate(from, to, date)
 }

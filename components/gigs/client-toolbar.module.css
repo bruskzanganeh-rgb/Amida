@@ -1,0 +1,12 @@
+.toolbar {
+  --control-height: 36px;
+}
+
+.toolbar :is(button, input) {
+  height: var(--control-height);
+  min-height: var(--control-height);
+}
+
+@media (max-width: 767px) {
+  .toolbar { --control-height: 44px; }
+}

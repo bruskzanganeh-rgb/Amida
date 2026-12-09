@@ -123,8 +123,8 @@ const guide = {
     {
       method: 'GET',
       path: `${BASE}/summary`,
-      scope: 'any valid key',
-      description: 'AI-friendly overview: upcoming gigs, unpaid invoices, recent expenses, yearly stats',
+      scope: 'read:gigs + read:invoices + read:expenses',
+      description: 'Overview for the active company and key owner. UTC calendar dates; yearly stats end on December 31. Stats include base_currency and invoiced_totals/paid_totals/fee_totals arrays. Legacy total_invoiced/total_paid/total_fees are null when an amount cannot be converted to the company currency; use the currency arrays instead. Zero is a valid converted amount.',
     },
 
     { method: 'GET', path: `${BASE}/gig-types`, scope: 'any valid key', description: 'List gig types with VAT rates' },
@@ -309,7 +309,7 @@ const guide = {
       prompt: 'Mark invoice 46 as paid',
       call: `PATCH ${BASE}/invoices/{id} with { status: "paid", paid_date: "..." }`,
     },
-    { prompt: 'How much have I invoiced this year?', call: `GET ${BASE}/summary → stats.total_invoiced` },
+    { prompt: 'How much have I invoiced this year?', call: `GET ${BASE}/summary → stats.invoiced_totals (separate currencies; total_invoiced may be null)` },
     { prompt: 'Add a travel expense for a gig', call: `POST ${BASE}/expenses with { gig_id: "..." }` },
     {
       prompt: 'Scan a receipt and create expense',

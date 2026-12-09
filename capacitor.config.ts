@@ -7,17 +7,19 @@ const config: CapacitorConfig = {
   server: {
     url: 'https://amida.babalisk.com',
     cleartext: false,
+    errorPath: 'connection.html',
   },
   ios: {
     scheme: 'Amida',
     contentInset: 'never',
-    backgroundColor: '#0B1E3A',
+    backgroundColor: '#123337',
     scrollEnabled: false,
   },
   plugins: {
     SplashScreen: {
-      launchAutoHide: false, // We hide manually after web content loads
-      backgroundColor: '#0B1E3A',
+      launchAutoHide: true,
+      launchShowDuration: 450,
+      backgroundColor: '#123337',
     },
   },
 }

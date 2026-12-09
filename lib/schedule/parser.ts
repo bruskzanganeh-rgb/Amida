@@ -56,6 +56,7 @@ const ScannedScheduleSchema = z.object({
   project_name: z.string().nullable().optional(),
   venue: z.string().nullable().optional(), // Dominant/fallback venue
   venues: z.record(z.string(), z.string()).nullable().optional(), // Per-date venue overrides (yyyy-MM-dd → venue)
+  organizer: z.string().nullable().optional(), // Hiring orchestra/ensemble/company — matched against clients
   confidence: z.number().min(0).max(1),
 })
 
@@ -119,7 +120,7 @@ function getScanPrompt(locale: string, today: string = new Date().toISOString().
   if (locale === 'sv') {
     return `Du läser ett repetitions- eller konsertschema för en frilansmusiker.
 Dagens datum är ${today}. Om inget år anges, välj det närmaste framtida datumet.
-Extrahera alla datum med tider, typ av aktivitet, OCH plats per datum.
+Extrahera alla datum med tider, typ av aktivitet, OCH plats per datum, samt arrangören.
 
 Typer (normalisera till dessa):
 - Rep: Repetition, instudering, genomspelning
@@ -133,6 +134,8 @@ VIKTIGT om platser (venue):
 - Om ALLA datum har samma plats, sätt "venue" (huvudplatsen) och låt "venues" vara null
 - Om det finns en huvudsaklig repetitionsplats + olika konsertplatser: sätt "venue" till repetitionsplatsen och fyll "venues" ENDAST för dagar med avvikande plats
 - Om platsen är otydlig för ett datum, utelämna det datumet från "venues"
+
+Arrangör (organizer): orkestern, ensemblen eller företaget som står bakom schemat och anlitar musikern (t.ex. i sidhuvud, logga eller avsändare). Inte spelplatsen, dirigenten eller solisten. null om det inte framgår.
 
 Returnera ENDAST JSON:
 {
@@ -154,6 +157,7 @@ Returnera ENDAST JSON:
     "2026-03-06": "Konserthuset, Stockholm",
     "2026-03-07": "Uppsala Konsert & Kongress"
   },
+  "organizer": "Kungliga Filharmonikerna",
   "confidence": 0.95
 }
 
@@ -163,6 +167,7 @@ Regler:
 - Om sluttid saknas, sätt end till null
 - project_name och venue kan vara null om otydliga
 - venues kan vara null om alla datum har samma plats
+- organizer kan vara null om arrangören inte framgår
 - confidence: 0-1, din säkerhet
 
 VIKTIGT: Returnera BARA JSON, inget annat.`
@@ -170,7 +175,7 @@ VIKTIGT: Returnera BARA JSON, inget annat.`
 
   return `You are reading a rehearsal or concert schedule for a freelance musician.
 Today's date is ${today}. When dates lack a year, use the nearest future occurrence.
-Extract all dates with times, activity type, AND venue per date.
+Extract all dates with times, activity type, AND venue per date, plus the organizer.
 
 Types (normalize to these):
 - Rehearsal: Rehearsal, rep, repetition, run-through
@@ -184,6 +189,8 @@ IMPORTANT about venues:
 - If ALL dates share the same venue, set "venue" (main venue) and leave "venues" null
 - If there's a main rehearsal venue + different concert venues: set "venue" to the rehearsal venue and fill "venues" ONLY for days with a different venue
 - If the venue is unclear for a date, omit that date from "venues"
+
+Organizer: the orchestra, ensemble or company behind the schedule that hires the musician (e.g. in the header, logo or sender). Not the venue, conductor or soloist. null if not stated.
 
 Return ONLY JSON:
 {
@@ -205,6 +212,7 @@ Return ONLY JSON:
     "2026-03-06": "Concert Hall, Stockholm",
     "2026-03-07": "Uppsala Concert Hall"
   },
+  "organizer": "Royal Philharmonic Orchestra",
   "confidence": 0.95
 }
 
@@ -214,6 +222,7 @@ Rules:
 - If end time is missing, set end to null
 - project_name and venue can be null if unclear
 - venues can be null if all dates share the same venue
+- organizer can be null if not stated
 - confidence: 0-1, your certainty
 
 IMPORTANT: Return ONLY JSON, nothing else.`

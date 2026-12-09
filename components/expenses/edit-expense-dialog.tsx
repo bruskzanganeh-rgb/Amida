@@ -15,9 +15,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Checkbox } from '@/components/ui/checkbox'
-import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
 import { readJsonSafe } from '@/lib/http'
-import { convert, SUPPORTED_CURRENCIES, type SupportedCurrency } from '@/lib/currency/exchange'
+import { SUPPORTED_CURRENCIES } from '@/lib/currency/exchange'
 import { Loader2, Trash2, Upload, Image as ImageIcon, X } from 'lucide-react'
 import NextImage from 'next/image'
 import { toast } from 'sonner'
@@ -37,6 +36,7 @@ type Expense = {
   category: string | null
   notes: string | null
   attachment_url: string | null
+  reimbursement_payer_name?: string | null
   is_private: boolean | null
   sent_to_accountant_at: string | null
   gig_id: string | null
@@ -79,7 +79,6 @@ export function EditExpenseDialog({
   const t = useTranslations('expense')
   const tc = useTranslations('common')
   const tt = useTranslations('toast')
-  const { code: baseCurrency } = useBaseCurrency()
   const [saving, setSaving] = useState(false)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const [deleting, setDeleting] = useState(false)
@@ -105,6 +104,26 @@ export function EditExpenseDialog({
   // Raw string for the amount field so it can be cleared (empty) and accept
   // in-progress decimals like "0." without snapping back to 0.
   const [amountStr, setAmountStr] = useState('')
+
+  async function loadAttachment(expenseId: string) {
+    setAttachmentLoading(true)
+    try {
+      const response = await fetch(`/api/expenses/${expenseId}/attachment`)
+      if (response.ok) {
+        const data = await readJsonSafe<{ url: string }>(response)
+        setAttachmentUrl(data?.url ?? null)
+      } else {
+        setAttachmentUrl(null)
+      }
+    } catch (error) {
+      console.error('Error loading attachment:', error)
+      setAttachmentUrl(null)
+      toast.error(tt('pdfLoadError'))
+    } finally {
+      setAttachmentLoading(false)
+    }
+  }
+
 
   // Uppdatera form och ladda attachment när expense ändras
   useEffect(() => {
@@ -140,25 +159,6 @@ export function EditExpenseDialog({
       setHasAttachment(false)
     }
   }, [open])
-
-  async function loadAttachment(expenseId: string) {
-    setAttachmentLoading(true)
-    try {
-      const response = await fetch(`/api/expenses/${expenseId}/attachment`)
-      if (response.ok) {
-        const data = await readJsonSafe<{ url: string }>(response)
-        setAttachmentUrl(data?.url ?? null)
-      } else {
-        setAttachmentUrl(null)
-      }
-    } catch (error) {
-      console.error('Error loading attachment:', error)
-      setAttachmentUrl(null)
-      toast.error(tt('pdfLoadError'))
-    } finally {
-      setAttachmentLoading(false)
-    }
-  }
 
   async function handleUploadAttachment(file: File) {
     if (!expense) return
@@ -239,23 +239,7 @@ export function EditExpenseDialog({
     setSaving(true)
 
     try {
-      // Recompute the base-currency amount from the current currency/amount/date so it
-      // stays correct when any of them change (and for non-SEK base currencies).
-      let amountBase = formData.amount
-      if (formData.currency !== baseCurrency && formData.date) {
-        try {
-          const { converted } = await convert(
-            formData.amount,
-            formData.currency as SupportedCurrency,
-            baseCurrency,
-            formData.date,
-          )
-          amountBase = converted
-        } catch {
-          amountBase = expense.amount_base ?? formData.amount
-        }
-      }
-
+      // The server recalculates only when amount, currency or date actually changes.
       const response = await fetch(`/api/expenses/${expense.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -264,7 +248,6 @@ export function EditExpenseDialog({
           supplier: formData.supplier,
           amount: formData.amount,
           currency: formData.currency,
-          amount_base: amountBase,
           category: formData.category,
           notes: formData.notes || null,
           gig_id: formData.gig_id === 'none' ? null : formData.gig_id,
@@ -321,7 +304,7 @@ export function EditExpenseDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-h-[90vh] flex flex-col w-[95vw] md:max-w-5xl">
+        <DialogContent className="max-h-[90vh] flex flex-col w-[95vw] md:max-w-5xl max-md:[&_input:not([type=file])]:min-h-[44px] max-md:[&_input]:text-[16px] max-md:[&_button[role=combobox]]:min-h-[44px] max-md:[&_button[role=combobox]]:text-[16px]">
           <DialogHeader>
             <DialogTitle>{t('editExpense')}</DialogTitle>
             <DialogDescription>{t('editExpenseDescription')}</DialogDescription>
@@ -378,13 +361,14 @@ export function EditExpenseDialog({
                 </div>
               ) : hasAttachment && !attachmentUrl ? (
                 <div className="space-y-2">
-                  <div className="w-full h-40 md:h-56 rounded-lg border-2 border-dashed border-amber-300 dark:border-amber-900/40 bg-amber-50 dark:bg-amber-950/30 flex items-center justify-center">
-                    <p className="text-xs text-amber-600 text-center px-2">{t('couldNotLoad')}</p>
-                  </div>
+                  <p role="status" className="text-sm text-muted-foreground">{t('receiptUnavailable')}</p>
+                  <Button variant="outline" size="sm" className="w-full max-md:min-h-[44px]" disabled={uploadingAttachment} onClick={() => loadAttachment(expense.id)}>
+                    {tc('retry')}
+                  </Button>
                   <Button
                     variant="outline"
                     size="sm"
-                    className="w-full text-xs"
+                    className="w-full text-xs max-md:min-h-[44px] max-md:text-[14px]"
                     onClick={() => fileInputRef.current?.click()}
                     disabled={uploadingAttachment}
                   >
@@ -393,7 +377,7 @@ export function EditExpenseDialog({
                     ) : (
                       <>
                         <Upload className="h-3 w-3 mr-1" />
-                        {tc('upload')}
+                        {t('replaceReceipt')}
                       </>
                     )}
                   </Button>
@@ -401,7 +385,7 @@ export function EditExpenseDialog({
               ) : (
                 <div className="space-y-2">
                   <div
-                    className="w-full h-40 md:h-56 rounded-lg border-2 border-dashed border-gray-300 dark:border-border flex flex-col items-center justify-center cursor-pointer hover:border-gray-400 dark:hover:border-gray-600 transition-colors"
+                    className="w-full h-16 md:h-56 rounded-lg border-2 border-dashed border-gray-300 dark:border-border flex flex-col items-center justify-center cursor-pointer hover:border-gray-400 dark:hover:border-gray-600 transition-colors"
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <ImageIcon className="h-8 w-8 text-gray-300 dark:text-gray-600 mb-2" />
@@ -410,7 +394,7 @@ export function EditExpenseDialog({
                   <Button
                     variant="outline"
                     size="sm"
-                    className="w-full text-xs"
+                    className="w-full text-xs max-md:min-h-[44px] max-md:text-[14px]"
                     onClick={() => fileInputRef.current?.click()}
                     disabled={uploadingAttachment}
                   >
@@ -486,7 +470,7 @@ export function EditExpenseDialog({
                     value={formData.currency}
                     onValueChange={(value) => setFormData({ ...formData, currency: value })}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -506,7 +490,7 @@ export function EditExpenseDialog({
                   value={formData.category}
                   onValueChange={(value) => setFormData({ ...formData, category: value })}
                 >
-                  <SelectTrigger>
+                  <SelectTrigger className="w-full">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -529,15 +513,15 @@ export function EditExpenseDialog({
                 />
               </div>
 
-              <label className="flex items-center gap-2 cursor-pointer">
+              <label className="flex items-center gap-2 cursor-pointer max-md:min-h-[44px]">
                 <Checkbox
                   checked={formData.is_private}
                   onCheckedChange={(checked) => setFormData({ ...formData, is_private: checked === true })}
                 />
-                <span className="text-sm">{t('privateHint')}</span>
+                <span className="text-sm">{expense?.reimbursement_payer_name && formData.is_private ? t('paidByName', { name: expense.reimbursement_payer_name }) : t('privateHint')}</span>
               </label>
 
-              <label className="flex items-center gap-2 cursor-pointer">
+              <label className="flex items-center gap-2 cursor-pointer max-md:min-h-[44px]">
                 <Checkbox
                   checked={!!formData.sent_to_accountant_at}
                   onCheckedChange={(checked) =>
@@ -574,7 +558,7 @@ export function EditExpenseDialog({
             </div>
           </div>
 
-          <DialogFooter className="flex justify-between">
+          <DialogFooter className="flex justify-between shrink-0 max-md:[&_button]:min-h-[44px] max-md:[&_button]:text-[14px]">
             <Button
               variant="ghost"
               className="text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"

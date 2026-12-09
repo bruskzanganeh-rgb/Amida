@@ -30,8 +30,8 @@ export function BottomNav() {
               href={item.href}
               onClick={haptic}
               className={cn(
-                'relative flex flex-col items-center justify-center gap-1 flex-1 h-full transition-colors',
-                isActive ? 'text-primary' : 'text-muted-foreground',
+                'relative flex flex-col items-center justify-center gap-1 flex-1 h-[56px] transition-colors',
+                isActive ? 'text-primary bg-accent rounded-lg' : 'text-muted-foreground',
               )}
             >
               <item.icon className="h-6 w-6" />
@@ -40,7 +40,7 @@ export function BottomNav() {
                   {actionCount > 9 ? '9+' : actionCount}
                 </span>
               )}
-              <span className="text-[10px] font-medium leading-tight">{t(item.nameKey)}</span>
+              <span className="text-[10px] max-[360px]:text-[9px] font-medium leading-tight">{t(item.nameKey)}</span>
             </Link>
           )
         })}

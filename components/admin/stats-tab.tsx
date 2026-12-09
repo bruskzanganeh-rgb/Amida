@@ -24,10 +24,10 @@ type Stats = {
   totalUsers: number
   proUsers: number
   freeUsers: number
-  mrr: number
-  arr: number
-  monthlySubscribers: number
-  yearlySubscribers: number
+  mrr: number | null
+  arr: number | null
+  monthlySubscribers: number | null
+  yearlySubscribers: number | null
   adminSetPro: number
   totalImpressions: number
   sponsorImpressionBreakdown?: SponsorImpressionRow[]
@@ -99,7 +99,7 @@ export function StatsTab({ stats: initialStats }: { stats: Stats | null }) {
               {stats?.proUsers ?? '-'}
               {(stats?.adminSetPro ?? 0) > 0 && (
                 <span className="text-sm font-normal text-muted-foreground ml-1">
-                  (+{stats!.adminSetPro} {t('adminSetPro')})
+                  ({stats!.adminSetPro} {t('adminSetPro')})
                 </span>
               )}
             </p>
@@ -114,7 +114,7 @@ export function StatsTab({ stats: initialStats }: { stats: Stats | null }) {
         <Card>
           <CardContent className="pt-4">
             <p className="text-xs text-muted-foreground">{t('mrr')}</p>
-            <p className="text-2xl font-bold">{stats?.mrr ?? 0} SEK</p>
+            <p className="text-2xl font-bold">{stats?.mrr == null ? '—' : stats.mrr.toLocaleString(locale, { style: 'currency', currency: 'SEK' })}</p>
           </CardContent>
         </Card>
       </div>
@@ -124,21 +124,19 @@ export function StatsTab({ stats: initialStats }: { stats: Stats | null }) {
         <Card>
           <CardContent className="pt-4">
             <p className="text-xs text-muted-foreground">{t('arr')}</p>
-            <p className="text-2xl font-bold">{stats?.arr ?? 0} SEK</p>
+            <p className="text-2xl font-bold">{stats?.arr == null ? '—' : stats.arr.toLocaleString(locale, { style: 'currency', currency: 'SEK' })}</p>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="pt-4">
             <p className="text-xs text-muted-foreground">{t('monthlySubscribers')}</p>
-            <p className="text-2xl font-bold">{stats?.monthlySubscribers ?? 0}</p>
-            <p className="text-xs text-muted-foreground">{t('perMonth')}</p>
+            <p className="text-2xl font-bold">{stats?.monthlySubscribers ?? '—'}</p>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="pt-4">
             <p className="text-xs text-muted-foreground">{t('yearlySubscribers')}</p>
-            <p className="text-2xl font-bold">{stats?.yearlySubscribers ?? 0}</p>
-            <p className="text-xs text-muted-foreground">{t('perYear')}</p>
+            <p className="text-2xl font-bold">{stats?.yearlySubscribers ?? '—'}</p>
           </CardContent>
         </Card>
       </div>

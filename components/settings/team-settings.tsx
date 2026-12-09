@@ -1,6 +1,8 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { OwnerHandover } from './owner-handover'
+import { PlanStatus } from '@/components/subscription/plan-status'
+import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -15,18 +17,26 @@ import { useCompany } from '@/lib/hooks/use-company'
 import { useSubscription } from '@/lib/hooks/use-subscription'
 import { createClient } from '@/lib/supabase/client'
 import { readJsonSafe } from '@/lib/http'
+import { useGigFilter } from '@/lib/hooks/use-gig-filter'
+import { confirmedWrite } from '@/lib/confirmed-write'
 
 export function TeamSettings() {
   const t = useTranslations('team')
   const tc = useTranslations('common')
-  const { company, companyId, isOwner, members, mutate } = useCompany()
-  const { isTeam } = useSubscription()
-  const [inviteUrl, setInviteUrl] = useState('')
+  const { userId, company, companyId, isOwner, members, mutate, loading: companyLoading, error: companyError } = useCompany()
+  const { isTeam, loading: planLoading, loadError, refresh: refreshPlan } = useSubscription()
+  const scopeKey = `${userId || ''}:${companyId || ''}:${isOwner}`
+  const scope = useMemo(() => ({ key: scopeKey }), [scopeKey])
+  const scopeRef = useRef(scope)
+  useLayoutEffect(() => { scopeRef.current = scope }, [scope])
+  const [createdInvite, setCreatedInvite] = useState<{ id: string; url: string; scope: { key: string } } | null>(null)
+  const inviteUrl = createdInvite?.scope === scope ? createdInvite.url : ''
+  const creatingScope = useRef<{ key: string } | null>(null)
   const [inviteEmail, setInviteEmail] = useState('')
   const [creating, setCreating] = useState(false)
   const [copied, setCopied] = useState(false)
   const [removeMemberId, setRemoveMemberId] = useState<string | null>(null)
-  const [showOnlyMyData, setShowOnlyMyData] = useState(false)
+  const { showOnlyMine: showOnlyMyData, toggleShowOnlyMine: handleToggleShowOnlyMyData, loaded: filterLoaded, loadError: filterError, saving: filterSaving, retry: retryFilter } = useGigFilter()
   const [editingMemberId, setEditingMemberId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
   const [savingName, setSavingName] = useState(false)
@@ -39,38 +49,49 @@ export function TeamSettings() {
       used_by: string | null
     }[]
   >([])
+  const [invitesError, setInvitesError] = useState(false)
+  const [invitesLoading, setInvitesLoading] = useState(false)
+  const [invitesRefresh, setInvitesRefresh] = useState(0)
   const [revokeInviteId, setRevokeInviteId] = useState<string | null>(null)
   const supabase = createClient()
 
-  useEffect(() => {
-    supabase.auth.getUser().then(({ data: { user } }) => {
-      if (!user) return
-      supabase
-        .from('company_settings')
-        .select('show_only_my_data')
-        .eq('user_id', user.id)
-        .single()
-        .then(({ data }) => {
-          if (data) setShowOnlyMyData(data.show_only_my_data ?? false)
-        })
-    })
-  }, [supabase])
 
   useEffect(() => {
-    if (!companyId) return
-    supabase
+    let cancelled = false
+    setPendingInvites([])
+    setInvitesError(false)
+    setInvitesLoading(Boolean(companyId && isOwner))
+    if (!companyId || !isOwner) return () => { cancelled = true }
+    Promise.resolve(supabase
       .from('company_invitations')
       .select('id, invited_email, created_at, expires_at, used_by')
       .eq('company_id', companyId)
       .is('used_by', null)
-      .order('created_at', { ascending: false })
-      .then(({ data }) => {
-        if (data) setPendingInvites(data)
+      .order('created_at', { ascending: false }))
+      .then(({ data, error }) => {
+        if (error || !data) throw new Error('Invitations unavailable')
+        if (!cancelled) setPendingInvites(data)
       })
-  }, [companyId, supabase])
+      .catch(() => { if (!cancelled) setInvitesError(true) })
+      .finally(() => { if (!cancelled) setInvitesLoading(false) })
+    return () => { cancelled = true }
+  }, [userId, companyId, isOwner, supabase, invitesRefresh])
+
+  useEffect(() => {
+    setCreatedInvite(null)
+    setInviteEmail('')
+    setCopied(false)
+    setCreating(false)
+  }, [scopeKey])
+
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60_000)
+    return () => clearInterval(timer)
+  }, [])
 
   function timeAgo(dateStr: string) {
-    const diff = Date.now() - new Date(dateStr).getTime()
+    const diff = now - new Date(dateStr).getTime()
     const minutes = Math.floor(diff / 60000)
     if (minutes < 60) return `${minutes}m`
     const hours = Math.floor(minutes / 60)
@@ -80,7 +101,7 @@ export function TeamSettings() {
   }
 
   function timeUntil(dateStr: string) {
-    const diff = new Date(dateStr).getTime() - Date.now()
+    const diff = new Date(dateStr).getTime() - now
     if (diff <= 0) return '0d'
     const hours = Math.floor(diff / 3600000)
     if (hours < 24) return `${hours}h`
@@ -89,71 +110,66 @@ export function TeamSettings() {
   }
 
   async function handleRevokeInvite(inviteId: string) {
-    const { error } = await supabase.from('company_invitations').delete().eq('id', inviteId)
-    if (error) {
+    const requestScope = scopeRef.current
+    const saved = await confirmedWrite(() => supabase.from('company_invitations').delete().eq('id', inviteId).select('id').single(), 'id', inviteId)
+    if (scopeRef.current !== requestScope) return
+    if (!saved) {
       toast.error(t('revokeError'))
     } else {
       setPendingInvites((prev) => prev.filter((i) => i.id !== inviteId))
+      setCreatedInvite(prev => prev?.id === inviteId ? null : prev)
+      setCopied(false)
       toast.success(t('inviteRevoked'))
     }
   }
 
-  async function handleToggleShowOnlyMyData() {
-    const newValue = !showOnlyMyData
-    setShowOnlyMyData(newValue)
-    const {
-      data: { user },
-    } = await supabase.auth.getUser()
-    if (!user) return
-    const { error } = await supabase
-      .from('company_settings')
-      .update({ show_only_my_data: newValue })
-      .eq('user_id', user.id)
-    if (error) {
-      setShowOnlyMyData(!newValue)
-      toast.error(tc('saveError'))
-    } else {
-      toast.success(tc('saved'))
-    }
-  }
-
   async function handleCreateInvite() {
+    const requestScope = scopeRef.current
+    if (!isOwner || !userId || !companyId || creatingScope.current === requestScope) return
+    creatingScope.current = requestScope
+    const sentEmail = inviteEmail
     setCreating(true)
     try {
       const res = await fetch('/api/invitations/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: inviteEmail || undefined }),
+        body: JSON.stringify({ email: sentEmail || undefined }),
       })
 
-      const data = await readJsonSafe<{ error?: string; url: string; emailSent?: boolean }>(res)
+      const data = await readJsonSafe<{ error?: string; code?: string; id: string; url: string; emailSent?: boolean }>(res)
+      if (scopeRef.current !== requestScope) return
       if (!res.ok) {
-        toast.error(data?.error || t('inviteError'))
+        toast.error(data?.code === 'team_capacity_reached' ? t('teamCapacityReached') : data?.error || t('inviteError'))
         return
       }
-      if (!data) {
+      if (!data || typeof data.id !== 'string' || !data.id || typeof data.url !== 'string' || !data.url) {
         toast.error(t('inviteError'))
         return
       }
 
-      setInviteUrl(data.url)
-      const sentEmail = inviteEmail
-      setInviteEmail('')
+      setCreatedInvite({ id: data.id, url: data.url, scope: requestScope })
+      setCopied(false)
+      setInvitesRefresh(value => value + 1)
+      setInviteEmail(current => current === sentEmail ? '' : current)
       if (data.emailSent) {
         toast.success(t('inviteEmailSent', { email: sentEmail }))
       } else {
         toast.success(sentEmail ? t('inviteCreated') : t('inviteCreatedNoEmail'))
       }
     } catch {
-      toast.error(t('inviteError'))
+      if (scopeRef.current === requestScope) toast.error(t('inviteError'))
     } finally {
-      setCreating(false)
+      if (creatingScope.current === requestScope) creatingScope.current = null
+      if (scopeRef.current === requestScope) setCreating(false)
     }
   }
 
   async function copyInviteUrl() {
+    if (!inviteUrl) return
+    const requestScope = scopeRef.current
     try {
       await navigator.clipboard.writeText(inviteUrl)
+      if (scopeRef.current !== requestScope) return
       setCopied(true)
       setTimeout(() => setCopied(false), 2000)
     } catch {
@@ -165,9 +181,9 @@ export function TeamSettings() {
     if (!companyId || !company) return
     const newVisibility = company.gig_visibility === 'shared' ? 'personal' : 'shared'
 
-    const { error } = await supabase.from('companies').update({ gig_visibility: newVisibility }).eq('id', companyId)
+    const saved = await confirmedWrite(() => supabase.from('companies').update({ gig_visibility: newVisibility }).eq('id', companyId).select('id').single(), 'id', companyId)
 
-    if (error) {
+    if (!saved) {
       toast.error(t('visibilityError'))
     } else {
       mutate()
@@ -176,12 +192,12 @@ export function TeamSettings() {
   }
 
   async function handleRemoveMember(memberId: string) {
-    const { error } = await supabase
+    const saved = await confirmedWrite(() => supabase
       .from('company_members')
       .update({ removed_at: new Date().toISOString() })
-      .eq('id', memberId)
+      .eq('id', memberId).select('id').single(), 'id', memberId)
 
-    if (error) {
+    if (!saved) {
       toast.error(t('removeMemberError'))
     } else {
       mutate()
@@ -192,12 +208,12 @@ export function TeamSettings() {
   async function handleSaveMemberName() {
     if (!editingMemberId) return
     setSavingName(true)
-    const { error } = await supabase
+    const saved = await confirmedWrite(() => supabase
       .from('company_members')
       .update({ full_name: editName || null })
-      .eq('id', editingMemberId)
+      .eq('id', editingMemberId!).select('id').single(), 'id', editingMemberId)
 
-    if (error) {
+    if (!saved) {
       toast.error(tc('saveError'))
     } else {
       mutate()
@@ -207,8 +223,17 @@ export function TeamSettings() {
     setSavingName(false)
   }
 
+  if (planLoading || loadError) return <PlanStatus error={loadError} retry={refreshPlan} />
+
+  if (companyLoading || companyError) return (
+    <div role={companyError ? 'alert' : 'status'} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card p-4 text-sm">
+      <p className="text-muted-foreground">{companyError ? t('loadFailed') : tc('loading')}</p>
+      {companyError && <Button variant="outline" size="sm" onClick={() => void mutate()}>{t('retry')}</Button>}
+    </div>
+  )
+
   if (!isTeam) {
-    return (
+    const emptyState=(
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -222,6 +247,7 @@ export function TeamSettings() {
         </CardContent>
       </Card>
     )
+    return companyId && userId ? <OwnerHandover key={scopeKey} companyId={companyId} userId={userId} owner={isOwner} members={members} emptyState={emptyState} /> : emptyState
   }
 
   return (
@@ -252,7 +278,7 @@ export function TeamSettings() {
                       }}
                       autoFocus
                     />
-                    <Button size="sm" className="h-7 text-xs px-2" onClick={handleSaveMemberName} disabled={savingName}>
+                    <Button aria-label={tc('save')} size="sm" className="h-7 text-xs px-2" onClick={handleSaveMemberName} disabled={savingName}>
                       {savingName ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
                     </Button>
                   </div>
@@ -283,6 +309,7 @@ export function TeamSettings() {
                     <Button
                       variant="ghost"
                       size="sm"
+                      aria-label={tc('edit')}
                       onClick={() => {
                         setEditingMemberId(member.id)
                         setEditName(member.full_name || '')
@@ -296,6 +323,7 @@ export function TeamSettings() {
                     <Button
                       variant="ghost"
                       size="sm"
+                      aria-label={t('removeMemberConfirmTitle')}
                       onClick={() => setRemoveMemberId(member.id)}
                       className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive"
                     >
@@ -308,7 +336,17 @@ export function TeamSettings() {
           ))}
         </CardContent>
       </Card>
+      {companyId && userId && members.some(m => m.role === 'member' && !m.removed_at) && (
+        <OwnerHandover key={scopeKey} companyId={companyId} userId={userId} owner={isOwner} members={members} />
+      )}
 
+
+      {isOwner && (invitesLoading || invitesError) && (
+        <div role={invitesError ? 'alert' : 'status'} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card p-4 text-sm">
+          <p className="text-muted-foreground">{t(invitesError ? 'invitationsLoadFailed' : 'invitationsLoading')}</p>
+          {invitesError && <Button variant="outline" size="sm" onClick={() => setInvitesRefresh(value => value + 1)}>{t('retry')}</Button>}
+        </div>
+      )}
       {/* Pending invitations */}
       {isOwner && pendingInvites.length > 0 && (
         <Card>
@@ -322,7 +360,7 @@ export function TeamSettings() {
           <CardContent className="space-y-2">
             {pendingInvites.map((invite) => {
               const expiresAt = invite.expires_at
-              const isExpired = expiresAt ? new Date(expiresAt).getTime() < Date.now() : false
+              const isExpired = expiresAt ? new Date(expiresAt).getTime() < now : false
               return (
                 <div
                   key={invite.id}
@@ -347,6 +385,7 @@ export function TeamSettings() {
                     <Button
                       variant="ghost"
                       size="sm"
+                      aria-label={t('revokeInvite')}
                       onClick={() => setRevokeInviteId(invite.id)}
                       className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive"
                     >
@@ -418,6 +457,8 @@ export function TeamSettings() {
           <CardHeader>
             <CardTitle>{t('personalFilter')}</CardTitle>
             <CardDescription>{t('personalFilterDescription')}</CardDescription>
+            {filterError && <div role="alert" className="flex items-center justify-between gap-3 text-sm"><span>{t('filterLoadFailed')}</span><Button variant="outline" size="sm" onClick={retryFilter}>{t('retry')}</Button></div>}
+            {!filterLoaded && <p role="status" className="text-sm text-muted-foreground">{tc('loading')}</p>}
           </CardHeader>
           <CardContent>
             <div className="flex items-center justify-between">
@@ -425,7 +466,7 @@ export function TeamSettings() {
                 <Label>{t('showOnlyMyData')}</Label>
                 <p className="text-xs text-muted-foreground">{t('showOnlyMyDataDesc')}</p>
               </div>
-              <Switch checked={showOnlyMyData} onCheckedChange={handleToggleShowOnlyMyData} />
+              <Switch aria-label={t('showOnlyMyData')} disabled={!filterLoaded || filterError || filterSaving} checked={showOnlyMyData} onCheckedChange={handleToggleShowOnlyMyData} />
             </div>
           </CardContent>
         </Card>

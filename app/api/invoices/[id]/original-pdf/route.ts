@@ -1,16 +1,22 @@
+import { createHash } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 
-// Extrahera filsökväg från public URL
-function extractFilePath(attachmentUrl: string): string | null {
+import { deletionFile } from '@/lib/account-deletion-files'
+
+function extractFilePath(attachmentUrl: string, invoiceId: string): string | null {
   try {
-    const url = new URL(attachmentUrl)
-    const pathParts = url.pathname.split('/storage/v1/object/public/expenses/')
-    if (pathParts.length > 1) {
-      return pathParts[1]
+    const file = deletionFile({ bucket: 'expenses', value: attachmentUrl }, process.env.NEXT_PUBLIC_SUPABASE_URL!)
+    if (!file) return null
+    const [bucketFolder, group, item, filename, ...extra] = file.path.split('/')
+    if (bucketFolder !== 'invoices' || extra.length) return null
+    if (group === 'originals') {
+      return item === invoiceId && filename && /^[a-zA-Z0-9._-]+$/.test(filename) ? file.path : null
     }
-    return null
+    // Older imports used invoices/year/filename or the invoice's own original.pdf.
+    if (filename || !item) return null
+    return /^\d{4}$/.test(group) || (group === invoiceId && item === 'original.pdf') ? file.path : null
   } catch {
     return null
   }
@@ -53,12 +59,41 @@ export async function GET(
       )
     }
 
-    const filePath = extractFilePath(invoice.original_pdf_url)
+    const reference = invoice.original_pdf_url
+    const isLegacyDocument = reference.startsWith(user.id + '/invoices/') &&
+      /^[a-zA-Z0-9._-]+[.]pdf$/i.test(reference.slice(user.id.length + '/invoices/'.length))
+    const filePath = isLegacyDocument ? reference : extractFilePath(reference, id)
     if (!filePath) {
       return NextResponse.json(
         { error: 'Could not read file path' },
         { status: 400 }
       )
+    }
+
+    if (!filePath.startsWith('invoices/originals/')) {
+      const { data: digest, error } = await supabase.rpc('legacy_original_digest', { p_invoice: id, p_path: filePath })
+      if (error) throw error
+      const requested = new URL(request.url).searchParams.get('version')
+      const headers = { 'Cache-Control': 'private, no-store' }
+      if (!digest || (requested !== null && requested !== digest)) {
+        return NextResponse.json({ error: 'The original PDF needs verification before it can be opened.' }, { status: 409, headers })
+      }
+      if (requested === null) {
+        return NextResponse.json({ url: `/api/invoices/${id}/original-pdf?version=${digest}` }, { headers })
+      }
+      const bucket = isLegacyDocument ? 'company-documents' : 'expenses'
+      const file = await serviceSupabase.storage.from(bucket).download(filePath)
+      if (file.error || !file.data) return NextResponse.json({ error: 'Original unavailable' }, { status: 404, headers })
+      const bytes = await file.data.arrayBuffer()
+      if (createHash('sha256').update(Buffer.from(bytes)).digest('hex') !== digest) {
+        return NextResponse.json({ error: 'The original file has changed.' }, { status: 409, headers })
+      }
+      const contentType = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'].includes(file.data.type)
+        ? file.data.type : 'application/octet-stream'
+      return new NextResponse(bytes, { headers: {
+        ...headers, 'Content-Type': contentType, 'Content-Security-Policy': "sandbox; default-src 'none'",
+        'X-Content-Type-Options': 'nosniff',
+      } })
     }
 
     // Skapa signerad URL (giltig i 1 timme) - needs service role for storage

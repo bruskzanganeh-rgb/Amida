@@ -1,8 +1,11 @@
 'use client'
 
+import { useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { useFormatLocale } from '@/lib/hooks/use-format-locale'
+import { invoiceVatDisplay } from '@/lib/invoices/vat-display'
 import { parseLocalDate } from '@/lib/dates'
+import { invoicePaymentTermsDays } from '@/lib/invoices/payment-terms'
 
 // Premium color palette (same as PDF)
 const colors = {
@@ -142,6 +145,7 @@ export function InvoicePreview({
   dueDate,
   lines,
   subtotal,
+  vatAmount,
   total,
   primaryVatRate,
   referencePerson,
@@ -150,11 +154,29 @@ export function InvoicePreview({
   locale: localeProp,
   currency: currencyProp = 'SEK',
 }: InvoicePreviewProps) {
+  const containerRef = useRef<HTMLDivElement>(null)
+  const pageRef = useRef<HTMLDivElement>(null)
+  const [pageHeight, setPageHeight] = useState(842)
+  const [previewWidth, setPreviewWidth] = useState(390)
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container) return
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width > 0) setPreviewWidth(entry.contentRect.width)
+    })
+    observer.observe(container)
+    const pageObserver = new ResizeObserver(([entry]) => {
+      setPageHeight(Math.max(842, entry.contentRect.height))
+    })
+    if (pageRef.current) pageObserver.observe(pageRef.current)
+    return () => { observer.disconnect(); pageObserver.disconnect() }
+  }, [])
   const t = useTranslations('invoice')
   const formatLocale = useFormatLocale()
 
   // Use client's invoice_language if provided, otherwise fall back to app locale
   const l = getLabels(localeProp || 'sv')
+  const termsDays = invoicePaymentTermsDays(invoiceDate, dueDate, client?.payment_terms)
 
   function formatCurrency(amount: number): string {
     const formatted = amount.toLocaleString(formatLocale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -185,43 +207,26 @@ export function InvoicePreview({
   const displayLines =
     lines.length > 0 ? lines : [{ description: l.invoicedAmount, amount: subtotal, vat_rate: primaryVatRate }]
 
-  // Group lines by VAT rate and calculate underlag (base amount) for each
-  const vatGroups = displayLines.reduce(
-    (acc, line) => {
-      const rate = line.vat_rate
-      if (!acc[rate]) {
-        acc[rate] = { underlag: 0, vat: 0 }
-      }
-      acc[rate].underlag += line.amount
-      acc[rate].vat += (line.amount * rate) / 100
-      return acc
-    },
-    {} as Record<number, { underlag: number; vat: number }>,
-  )
-
-  // Sort VAT rates (0% first, then ascending)
-  const sortedVatRates = Object.keys(vatGroups)
-    .map(Number)
-    .sort((a, b) => a - b)
+  const vatDisplay = invoiceVatDisplay(displayLines, subtotal, vatAmount, !!reverseCharge)
 
   // A4 proportions: 595 x 842 points
-  // Scale to fit in ~390px width: scale = 390/595 = 0.655
-  // Outer container: 390 x 551px
+  // Fit the available width; grow vertically so long invoices retain every line and total.
   return (
-    <div style={{ width: '390px', height: '551px', overflow: 'hidden' }}>
+    <div ref={containerRef} data-invoice-preview style={{ width: '100%', minWidth: 0, maxWidth: '390px', height: `${previewWidth * pageHeight / 595}px`, overflow: 'hidden' }}>
       <div
+        ref={pageRef}
         className="bg-white rounded-lg shadow-lg"
         style={{
           width: '595px',
-          height: '842px',
-          transform: 'scale(0.655)',
+          minHeight: '842px',
+          transform: `scale(${previewWidth / 595})`,
           transformOrigin: 'top left',
           fontFamily: 'system-ui, -apple-system, sans-serif',
           color: colors.primary,
         }}
       >
         {/* Page content with PDF-matching padding */}
-        <div style={{ padding: '50px', height: '100%', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ padding: '50px', minHeight: '842px', display: 'flex', flexDirection: 'column' }}>
           {/* Header - 2 column layout */}
           <div
             style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '30px' }}
@@ -338,10 +343,10 @@ export function InvoicePreview({
                 <span style={{ fontWeight: 'bold' }}>{referencePerson}</span>
               </div>
             )}
-            {client?.payment_terms && (
+            {termsDays !== null && (
               <div style={{ minWidth: '140px' }}>
                 <span style={{ color: colors.secondary }}>
-                  {client.payment_terms} {l.daysNet}
+                  {termsDays} {l.daysNet}
                 </span>
               </div>
             )}
@@ -442,9 +447,9 @@ export function InvoicePreview({
                 }}
               >
                 <span style={{ fontSize: '9px', color: colors.secondary }}>{l.subtotal}</span>
-                <span style={{ fontSize: '9px' }}>{formatCurrency(subtotal)}</span>
+                <span data-invoice-subtotal style={{ fontSize: '9px' }}>{formatCurrency(subtotal)}</span>
               </div>
-              {sortedVatRates.map((rate) => (
+              {vatDisplay.groups.map(({rate, basis, amount}) => (
                 <div
                   key={rate}
                   style={{
@@ -456,11 +461,14 @@ export function InvoicePreview({
                   }}
                 >
                   <span style={{ fontSize: '8px', color: colors.secondary }}>
-                    {l.vat} {rate}% ({l.basis} {formatCurrencyRaw(vatGroups[rate].underlag)})
+                    {l.vat} {rate}% ({l.basis} {formatCurrencyRaw(basis)})
                   </span>
-                  <span style={{ fontSize: '9px' }}>{formatCurrency(vatGroups[rate].vat)}</span>
+                  <span data-invoice-vat style={{ fontSize: '9px' }}>{formatCurrency(amount)}</span>
                 </div>
               ))}
+              {vatDisplay.groups.length === 0 && <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: '9px' }}>
+                <span>{l.vat}</span><span data-invoice-vat>{formatCurrency(vatDisplay.amount)}</span>
+              </div>}
               <div
                 style={{
                   display: 'flex',
@@ -472,7 +480,7 @@ export function InvoicePreview({
                 }}
               >
                 <span style={{ fontWeight: 'bold', fontSize: '10px', textTransform: 'uppercase' }}>{l.totalDue}</span>
-                <span style={{ fontWeight: 'bold', fontSize: '14px' }}>{formatCurrency(total)}</span>
+                <span data-invoice-total style={{ fontWeight: 'bold', fontSize: '14px' }}>{formatCurrency(total)}</span>
               </div>
             </div>
 

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { Resend } from 'resend'
+import { platformMailer } from '@/lib/email/mailer'
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { rateLimit, rateLimitResponse } from '@/lib/rate-limit'
@@ -36,14 +36,14 @@ export async function POST(request: NextRequest) {
 
     const config = Object.fromEntries((configRows || []).map((r) => [r.key, r.value]))
 
-    if (!config.resend_api_key) {
+    if (!config.resend_api_key && process.env.AMIDA_LOCAL_RELEASE_TEST !== '1') {
       return NextResponse.json({ error: 'Platform email is not configured. Contact admin.' }, { status: 400 })
     }
 
-    const resend = new Resend(config.resend_api_key)
+    const resend = platformMailer(config.resend_api_key)
     const fromEmail = config.resend_from_email || 'noreply@babalisk.com'
 
-    await resend.emails.send({
+    const result = await resend.emails.send({
       from: `Amida <${fromEmail}>`,
       to: [to_email],
       subject: 'Test av e-postinställningar',
@@ -59,6 +59,10 @@ export async function POST(request: NextRequest) {
         </div>
       `,
     })
+
+    if (result.error || !result.data?.id) {
+      return NextResponse.json({ error: 'The email provider did not confirm the test message.' }, { status: 502 })
+    }
 
     return NextResponse.json({ success: true, message: 'Test email sent!' })
   } catch (error) {

@@ -1,5 +1,8 @@
 'use client'
 
+import styles from './login.module.css'
+import { authReturnUrl } from '@/lib/auth-return-url'
+import { DeletionRecoveryNotice } from '@/components/auth/deletion-recovery-notice'
 import { Suspense, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { useRouter, useSearchParams } from 'next/navigation'
@@ -44,14 +47,15 @@ function LoginForm() {
         : error.message)
       setLoading(false)
     } else {
-      router.push(redirect)
+      const destination = authReturnUrl(window.location.origin, redirect, '/dashboard')
+      router.push(destination.pathname + destination.search + destination.hash)
       router.refresh()
     }
   }
 
   return (
-    <div className="dark min-h-screen flex items-center justify-center bg-[#0B1E3A] p-4">
-      <Card className="w-full max-w-md bg-[#102544] border-[#1a3a5c]">
+    <div className={`amida-auth-form ${styles.page}`}>
+      <Card className={styles.card}>
         <CardHeader className="text-center">
           <Image
             src="/logo.png"
@@ -64,9 +68,18 @@ function LoginForm() {
           <CardDescription>{t('loginDescription')}</CardDescription>
         </CardHeader>
         <CardContent>
+          <DeletionRecoveryNotice />
+          {searchParams.get('error') === 'auth' && (
+            <div role="alert" className={styles.notice}>
+              <p>{t('authLinkFailed')}</p>
+              <Link href="/forgot-password" className="mt-2 inline-flex items-center underline underline-offset-4" style={{ minHeight: 44 }}>
+                {t('requestNewResetLink')}
+              </Link>
+            </div>
+          )}
           <form onSubmit={handleLogin} className="space-y-4">
             {error && (
-              <div className="p-3 text-sm text-red-400 bg-red-950/50 rounded-lg">
+              <div role="alert" className={styles.error}>
                 {error}
               </div>
             )}
@@ -74,6 +87,7 @@ function LoginForm() {
               <Label htmlFor="email">{t('email')}</Label>
               <Input
                 id="email"
+                autoComplete="email"
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -83,14 +97,15 @@ function LoginForm() {
               />
             </div>
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
+              <div className={styles.passwordLabel}>
                 <Label htmlFor="password">{t('password')}</Label>
-                <Link href="/forgot-password" className="text-sm text-primary hover:underline">
+                <Link href="/forgot-password" className={styles.link}>
                   {t('forgotPassword')}
                 </Link>
               </div>
               <Input
                 id="password"
+                autoComplete="current-password"
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -105,7 +120,7 @@ function LoginForm() {
           </form>
           <p className="mt-4 text-center text-sm text-muted-foreground">
             {t('noAccount')}{' '}
-            <Link href="/signup" className="text-primary hover:underline">
+            <Link href="/signup" className={styles.link}>
               {t('createOne')}
             </Link>
           </p>

@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 
 interface PullToRefreshProps {
@@ -20,15 +20,21 @@ export function PullToRefresh({ onRefresh, children }: PullToRefreshProps) {
   const pullDistanceRef = useRef(0)
 
   // Keep refs in sync with state for use in native event handlers
-  refreshingRef.current = refreshing
-  pullDistanceRef.current = pullDistance
+  useLayoutEffect(() => {
+    refreshingRef.current = refreshing
+    pullDistanceRef.current = pullDistance
+  }, [refreshing, pullDistance])
 
   const handleRefresh = useCallback(async () => {
+    if (refreshingRef.current) return
+    refreshingRef.current = true
     setRefreshing(true)
     setPullDistance(THRESHOLD * 0.6)
     try {
       await onRefresh()
     } finally {
+      refreshingRef.current = false
+      pullDistanceRef.current = 0
       setRefreshing(false)
       setPullDistance(0)
     }
@@ -57,6 +63,7 @@ export function PullToRefresh({ onRefresh, children }: PullToRefreshProps) {
         setPullDistance(distance)
       } else {
         pulling.current = false
+        pullDistanceRef.current = 0
         setPullDistance(0)
       }
     }
@@ -68,6 +75,7 @@ export function PullToRefresh({ onRefresh, children }: PullToRefreshProps) {
       if (pullDistanceRef.current >= THRESHOLD) {
         handleRefresh()
       } else {
+        pullDistanceRef.current = 0
         setPullDistance(0)
       }
     }

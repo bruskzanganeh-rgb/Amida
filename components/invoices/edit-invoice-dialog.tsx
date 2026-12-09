@@ -1,6 +1,8 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, type ComponentProps, type SetStateAction } from 'react'
+import { useNavigationGuard } from 'nextjs-nav-guard'
+import { selectableClients } from '@/lib/clients/selectable'
 import { useTranslations } from 'next-intl'
 import {
   Dialog,
@@ -12,16 +14,18 @@ import {
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Loader2, Trash2, FileText, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { createClient } from '@/lib/supabase/client'
-import type { Database } from '@/lib/types/supabase'
 import { downloadFile } from '@/lib/download'
 import { readJsonSafe } from '@/lib/http'
 import { getRate, SUPPORTED_CURRENCIES, type SupportedCurrency } from '@/lib/currency/exchange'
+import { InvoicePreview } from './invoice-preview'
+import { convertInvoiceLines } from '@/lib/invoices/convert-lines'
 import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
 
 const round2 = (n: number) => Math.round(n * 100) / 100
@@ -46,6 +50,7 @@ type Invoice = {
 }
 
 type Client = {
+  archived_at?: string | null
   id: string
   name: string
 }
@@ -69,11 +74,22 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
 
   // PDF state
   const [pdfUrl, setPdfUrl] = useState<string | null>(null)
+  const [originalNeedsVerification, setOriginalNeedsVerification] = useState(false)
   const [pdfLoading, setPdfLoading] = useState(false)
   const [hasPdf, setHasPdf] = useState(false)
   const [pdfSource, setPdfSource] = useState<'sent' | 'original' | null>(null)
 
-  const [formData, setFormData] = useState({
+  type PreviewCompany = ComponentProps<typeof InvoicePreview>['company']
+  type PreviewClient = NonNullable<ComponentProps<typeof InvoicePreview>['client']> & { id: string; invoice_language?: string | null; reference_person?: string | null }
+  const [previewCompany, setPreviewCompany] = useState<PreviewCompany>(null)
+  const [previewClient, setPreviewClient] = useState<PreviewClient | null>(null)
+  const [previewClientLoading, setPreviewClientLoading] = useState(false)
+  const [previewClientError, setPreviewClientError] = useState(false)
+  const editSession = useRef(0)
+  const [converting, setConverting] = useState(false)
+  const [dirty, setDirty] = useState(false)
+  const [discardOpen, setDiscardOpen] = useState(false)
+  const [formData, setFormDataState] = useState({
     invoice_number: 0,
     client_id: '',
     invoice_date: '',
@@ -86,6 +102,14 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
     paid_date: '',
     currency: 'SEK',
   })
+  function setFormData(value: SetStateAction<typeof formData>) { setDirty(true); setFormDataState(value) }
+  function requestClose(next: boolean) {
+    if (next) { onOpenChange(true); return }
+    if (saving || deleting || converting) return
+    if (dirty) { setDiscardOpen(true); return }
+    onOpenChange(false)
+  }
+  const navigationGuard = useNavigationGuard({ enabled: open && (dirty || saving || converting || deleting) })
   // Raw display strings for the money fields so they can be cleared and accept
   // in-progress decimals; the field being typed keeps its raw string while the
   // coupled siblings are recomputed.
@@ -97,6 +121,51 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
   // rate — doing so would overwrite the correct per-line VAT. Detect it and treat
   // net/VAT as independent inputs instead.
   const [hasMixedVat, setHasMixedVat] = useState(false)
+  const [contentLoading, setContentLoading] = useState(true)
+  const [contentError, setContentError] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const [overrideTotals, setOverrideTotals] = useState(false)
+  type EditableLine = { id?: string; description: string; amount: string; vat_rate: string; is_vat_exempt: boolean }
+  const [editLines, setEditLines] = useState<EditableLine[]>([])
+  const [extra, setExtra] = useState({ notes: '', reference_person_override: '', reverse_charge: false, customer_vat_number: '' })
+  function calculatedTotals(rows: EditableLine[], reverseCharge = extra.reverse_charge) {
+    const subtotal = round2(rows.reduce((sum,line) => sum + (Number(line.amount) || 0), 0))
+    const vat_amount = reverseCharge ? 0 : round2(rows.reduce((sum,line) => sum + (line.is_vat_exempt ? 0 : (Number(line.amount) || 0) * (Number(line.vat_rate) || 0) / 100), 0))
+    return { subtotal, vat_amount, total: round2(subtotal + vat_amount) }
+  }
+  function applyCalculatedTotals(rows: EditableLine[]) {
+    const totals = calculatedTotals(rows)
+    setFormData(current => ({ ...current, ...totals }))
+    setSubtotalStr(String(totals.subtotal)); setVatAmountStr(String(totals.vat_amount)); setTotalStr(String(totals.total))
+  }
+  function changeLines(rows: EditableLine[]) {
+    setDirty(true)
+    setEditLines(rows)
+    setHasMixedVat(new Set(rows.map(line => line.is_vat_exempt ? '0' : line.vat_rate)).size > 1)
+    if (!overrideTotals) applyCalculatedTotals(rows)
+  }
+
+  async function changeCurrency(next: string) {
+    if (next === formData.currency || converting || saving || contentLoading || contentError) return
+    const session = editSession.current
+    setConverting(true)
+    try {
+      // Convert corrected header amounts using the same single rate as the rows.
+      const values = [...editLines, { amount: String(formData.subtotal) }, { amount: String(formData.vat_amount) }]
+      const converted = await convertInvoiceLines(values, formData.currency, next,
+        (from, to) => getRate(from as SupportedCurrency, to as SupportedCurrency, formData.invoice_date))
+      if (session !== editSession.current) return
+      toast.dismiss('edit-invoice-conversion')
+      const rows = converted.slice(0, editLines.length) as EditableLine[]
+      const subtotal = Number(converted[editLines.length].amount)
+      const vat_amount = Number(converted[editLines.length + 1].amount)
+      const totals = overrideTotals ? { subtotal, vat_amount, total: round2(subtotal + vat_amount) } : calculatedTotals(rows)
+      setEditLines(rows)
+      setFormData(current => ({ ...current, ...totals, currency: next }))
+      setSubtotalStr(String(totals.subtotal)); setVatAmountStr(String(totals.vat_amount)); setTotalStr(String(totals.total))
+    } catch { if (session === editSession.current) toast.error(t('invoiceConversionError'), { id: 'edit-invoice-conversion' }) }
+    finally { if (session === editSession.current) setConverting(false) }
+  }
 
   const statuses = [
     { value: 'draft', label: t('status.draft') },
@@ -105,10 +174,50 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
     { value: 'overdue', label: t('status.overdue') },
   ]
 
+  async function loadPdf(invoiceId: string, source: 'sent' | 'original', signal: AbortSignal) {
+    setPdfLoading(true)
+    setOriginalNeedsVerification(false)
+    setPdfSource(source)
+    try {
+      const endpoint =
+        source === 'sent' ? `/api/invoices/${invoiceId}/sent-pdf` : `/api/invoices/${invoiceId}/original-pdf`
+      const response = await fetch(endpoint, { signal })
+      if (signal.aborted) return
+      if (response.ok) {
+        const data = await readJsonSafe<{ url: string }>(response)
+        if (signal.aborted) return
+        setPdfUrl(data?.url ?? null)
+        setPdfSource(source)
+      } else {
+        setOriginalNeedsVerification(source === 'original' && response.status === 409)
+        setPdfUrl(null)
+        setPdfSource(null)
+      }
+    } catch (error) {
+      if (signal.aborted) return
+      console.error('Error loading PDF:', error)
+      setPdfUrl(null)
+      setPdfSource(null)
+    } finally {
+      if (!signal.aborted) setPdfLoading(false)
+    }
+  }
+
+
   // Update form and load PDF when invoice changes
   useEffect(() => {
+    let cancelled = false
+    const pdfController = new AbortController()
+    editSession.current += 1
+    toast.dismiss('edit-invoice-conversion')
+    setConverting(false)
     if (invoice && open) {
-      setFormData({
+      setDirty(false)
+      setDiscardOpen(false)
+      setContentLoading(true)
+      setContentError(false)
+      setPreviewCompany(null)
+      setFormDataState({
         invoice_number: invoice.invoice_number,
         client_id: invoice.client_id || '',
         invoice_date: invoice.invoice_date,
@@ -125,31 +234,66 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
       setVatAmountStr(invoice.vat_amount ? String(invoice.vat_amount) : '')
       setTotalStr(invoice.total ? String(invoice.total) : '')
       setInvoiceNumberStr(String(invoice.invoice_number ?? ''))
-      // Detect mixed VAT rates across the invoice's lines.
-      setHasMixedVat(false)
-      supabase
-        .from('invoice_lines')
-        .select('vat_rate')
-        .eq('invoice_id', invoice.id)
-        .then(({ data }) => {
-          const rates = new Set((data || []).map((l) => l.vat_rate).filter((r) => r != null))
-          setHasMixedVat(rates.size > 1)
-        })
+      void Promise.all([
+        supabase.from('invoices').select('*').eq('id', invoice.id).single(),
+        supabase.from('invoice_lines').select('*').eq('invoice_id', invoice.id).order('sort_order'),
+      ]).then(async ([header, rows]) => {
+        if (cancelled) return
+        if (header.error || rows.error || !header.data) throw new Error('Invoice unavailable')
+        const current = header.data
+        const { data: company, error: companyError } = await supabase.from('companies')
+          .select('company_name,org_number,address,email,phone,bank_account,bankgiro,iban,bic,bank_address,vat_registration_number,late_payment_interest_text,our_reference')
+          .eq('id', current.company_id!).single()
+        if (cancelled) return
+        if (companyError || !company) throw new Error('Company unavailable')
+        setPreviewCompany(company)
+        const loaded = (rows.data || []).map(line => ({ id: line.id, description: line.description, amount: String(line.amount), vat_rate: String(line.vat_rate ?? 0), is_vat_exempt: !!line.is_vat_exempt }))
+        const totals = calculatedTotals(loaded, !!current.reverse_charge)
+        setEditLines(loaded)
+        setRevision(current.content_revision)
+        setOverrideTotals(current.totals_overridden || !loaded.length || totals.subtotal !== current.subtotal || totals.vat_amount !== current.vat_amount)
+        setHasMixedVat(new Set(loaded.map(line => line.is_vat_exempt ? '0' : line.vat_rate)).size > 1)
+        setExtra({ notes: current.notes || '', reference_person_override: current.reference_person_override || '', reverse_charge: !!current.reverse_charge, customer_vat_number: current.customer_vat_number || '' })
+        setFormDataState({ invoice_number: current.invoice_number, client_id: current.client_id, invoice_date: current.invoice_date, due_date: current.due_date, subtotal: current.subtotal, vat_rate: current.vat_rate, vat_amount: current.vat_amount, total: current.total, status: current.status || 'draft', paid_date: current.paid_date || '', currency: current.currency || baseCurrency })
+        setSubtotalStr(String(current.subtotal)); setVatAmountStr(String(current.vat_amount)); setTotalStr(String(current.total)); setInvoiceNumberStr(String(current.invoice_number))
+      }).catch(() => { if (!cancelled) setContentError(true) })
+        .finally(() => { if (!cancelled) setContentLoading(false) })
+      setPdfUrl(null)
+      setPdfSource(null)
+      setPdfLoading(false)
       const hasSentPdf = !!invoice.pdf_url
       const hasOriginalPdf = !!invoice.original_pdf_url
       setHasPdf(hasSentPdf || hasOriginalPdf)
 
       if (hasSentPdf) {
-        loadPdf(invoice.id, 'sent')
+        loadPdf(invoice.id, 'sent', pdfController.signal)
       } else if (hasOriginalPdf) {
-        loadPdf(invoice.id, 'original')
+        loadPdf(invoice.id, 'original', pdfController.signal)
       } else {
         setPdfUrl(null)
         setPdfSource(null)
       }
     }
+    return () => { cancelled = true; pdfController.abort(); editSession.current += 1 }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [invoice, open])
+
+  useEffect(() => {
+    let cancelled = false
+    setPreviewClient(null)
+    setPreviewClientError(false)
+    if (!open || !formData.client_id) { setPreviewClientLoading(false); return }
+    setPreviewClientLoading(true)
+    void supabase.from('clients').select('id,name,org_number,address,payment_terms,invoice_language,reference_person')
+      .eq('id', formData.client_id).single().then(({data,error}) => {
+        if (cancelled) return
+        if (error || !data) setPreviewClientError(true)
+        else setPreviewClient({ ...data, payment_terms: data.payment_terms ?? undefined })
+        setPreviewClientLoading(false)
+      })
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, formData.client_id])
 
   // Clear state when dialog closes
   useEffect(() => {
@@ -160,32 +304,11 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
     }
   }, [open])
 
-  async function loadPdf(invoiceId: string, source: 'sent' | 'original') {
-    setPdfLoading(true)
-    try {
-      const endpoint =
-        source === 'sent' ? `/api/invoices/${invoiceId}/sent-pdf` : `/api/invoices/${invoiceId}/original-pdf`
-      const response = await fetch(endpoint)
-      if (response.ok) {
-        const data = await readJsonSafe<{ url: string }>(response)
-        setPdfUrl(data?.url ?? null)
-        setPdfSource(source)
-      } else {
-        setPdfUrl(null)
-        setPdfSource(null)
-      }
-    } catch (error) {
-      console.error('Error loading PDF:', error)
-      setPdfUrl(null)
-      setPdfSource(null)
-    } finally {
-      setPdfLoading(false)
-    }
-  }
-
   const handleSave = async () => {
-    if (!invoice) return
-
+    if (!invoice || saving || converting || contentLoading || contentError) return
+    if (editLines.some(line => !line.description.trim() || !line.amount.trim() || !Number.isFinite(Number(line.amount)) || !line.vat_rate.trim() || !Number.isFinite(Number(line.vat_rate)) || Number(line.vat_rate)<0 || Number(line.vat_rate)>100)) {
+      toast.error(t('editLineInvalid')); return
+    }
     setSaving(true)
 
     try {
@@ -208,24 +331,12 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
         }
       }
 
-      const { error } = await supabase
-        .from('invoices')
-        .update({
-          invoice_number: formData.invoice_number,
-          client_id: formData.client_id || undefined,
-          invoice_date: formData.invoice_date,
-          due_date: formData.due_date,
-          subtotal: formData.subtotal,
-          vat_rate: formData.vat_rate,
-          vat_amount: formData.vat_amount,
-          total: formData.total,
-          total_base: totalBase,
-          exchange_rate: exchangeRate,
-          status: formData.status as Database['public']['Enums']['invoice_status'],
-          paid_date: formData.paid_date || null,
-          currency: formData.currency,
-        })
-        .eq('id', invoice.id)
+      const { error } = await supabase.rpc('edit_invoice_with_lines', {
+        p_id: invoice.id, p_revision: revision,
+        p_invoice: { ...formData, ...extra, paid_date: formData.paid_date || null, total_base: totalBase, exchange_rate: exchangeRate },
+        p_lines: editLines.map(line => ({ ...line, amount: Number(line.amount), vat_rate: Number(line.vat_rate) })),
+        p_override_totals: overrideTotals,
+      })
 
       if (error) throw error
 
@@ -245,24 +356,8 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
     setDeleting(true)
 
     try {
-      // Collect linked gigs BEFORE deleting so we can revert their status —
-      // otherwise a gig (incl. an auto "Övrigt" gig) stays 'invoiced' forever
-      // and keeps counting as income with no backing invoice.
-      const { data: linkedGigs } = await supabase.from('invoice_gigs').select('gig_id').eq('invoice_id', invoice.id)
-      const gigIds = (linkedGigs || []).map((g: { gig_id: string }) => g.gig_id)
-
-      // Delete invoice_lines first
-      await supabase.from('invoice_lines').delete().eq('invoice_id', invoice.id)
-
-      const { error } = await supabase.from('invoices').delete().eq('id', invoice.id)
-
+      const { error } = await supabase.rpc('delete_invoice_with_links', { p_invoice_id: invoice.id })
       if (error) throw error
-
-      // Revert linked gigs back to completed so they can be re-invoiced and stop
-      // counting as paid/invoiced income.
-      if (gigIds.length > 0) {
-        await supabase.from('gigs').update({ status: 'completed' }).in('id', gigIds)
-      }
 
       toast.success(t('invoiceDeleted'))
       onSuccess()
@@ -280,8 +375,8 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
 
   return (
     <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="sm:max-w-lg md:max-w-[900px] max-h-[90vh] flex flex-col">
+      <Dialog open={open} onOpenChange={requestClose}>
+        <DialogContent className="sm:max-w-lg md:max-w-[900px] max-h-[90dvh] flex flex-col [&_input]:min-h-[44px] [&_input]:text-[16px] [&_button]:min-h-[44px] [&_button]:text-[14px] [&_label]:text-[13px] sm:[&_input]:min-h-8 sm:[&_input]:text-sm sm:[&_button]:min-h-8 sm:[&_button]:text-sm [&>[data-slot=dialog-close]]:min-w-[44px] [&>[data-slot=dialog-close]]:grid [&>[data-slot=dialog-close]]:place-items-center [&>[data-slot=dialog-close]]:top-2 [&>[data-slot=dialog-close]]:right-2">
           <DialogHeader>
             <DialogTitle>{t('editInvoice', { number: invoice.invoice_number })}</DialogTitle>
             <DialogDescription>
@@ -289,12 +384,19 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
             </DialogDescription>
           </DialogHeader>
 
+          {converting && <p role="status" className="text-sm text-muted-foreground">{t('convertingInvoice')}</p>}
           {/* Scrollable content area */}
           <div className="overflow-y-auto flex-1 -mx-6 px-6">
+            {hasPdf && <div className="md:hidden mb-3">
+              {originalNeedsVerification ? <p role="status" className="text-sm text-muted-foreground">{t('originalNeedsVerification')}</p> : (
+              <Button type="button" variant="outline" disabled={!pdfUrl || pdfLoading} onClick={() => pdfUrl && downloadFile(pdfUrl, `Invoice-${formData.invoice_number}.pdf`).catch(() => toast.error(t('errorOccurred')))}>
+                <FileText className="size-4 mr-2"/>{pdfSource === 'sent' ? t('sentPdf') : t('originalPdf')}
+              </Button>)}
+            </div>}
             {/* 2-column layout: PDF | Form on desktop, stacked on mobile */}
             <div className="flex flex-col md:flex-row gap-6">
               {/* Left column: PDF preview (hidden on mobile) */}
-              <div className="hidden md:block w-56 shrink-0 space-y-3">
+              <div className={hasPdf ? "hidden md:block w-56 shrink-0 space-y-3" : "hidden"}>
                 <Label className="text-sm font-medium">{pdfSource === 'sent' ? t('sentPdf') : t('originalPdf')}</Label>
 
                 {pdfLoading ? (
@@ -302,6 +404,8 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                     <Loader2 className="h-6 w-6 animate-spin mb-2" />
                     {tc('loading')}
                   </div>
+                ) : originalNeedsVerification ? (
+                  <p role="status" className="text-sm text-muted-foreground">{t('originalNeedsVerification')}</p>
                 ) : hasPdf && pdfUrl ? (
                   <div className="space-y-2">
                     <div className="relative h-80 border rounded-lg overflow-hidden bg-gray-100 dark:bg-muted">
@@ -322,7 +426,7 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                       variant="outline"
                       size="sm"
                       className="w-full text-xs"
-                      onClick={() => pdfUrl && downloadFile(pdfUrl, `Faktura-${formData.invoice_number}.pdf`)}
+                      onClick={() => pdfUrl && downloadFile(pdfUrl, `Invoice-${formData.invoice_number}.pdf`).catch(() => toast.error(t('errorOccurred')))}
                     >
                       <ExternalLink className="h-3 w-3 mr-1" />
                       {t('openInNewWindow')}
@@ -338,7 +442,7 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
               </div>
 
               {/* Right column: Form fields */}
-              <div className="flex-1 min-w-0 grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-3">
+              <fieldset disabled={saving || converting || contentLoading || contentError} className="flex-1 min-w-0 grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-3">
                 <div className="space-y-1">
                   <Label htmlFor="invoice_number">{t('invoiceNumber')}</Label>
                   <Input
@@ -359,11 +463,11 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                     value={formData.client_id}
                     onValueChange={(value) => setFormData({ ...formData, client_id: value })}
                   >
-                    <SelectTrigger className="truncate">
+                    <SelectTrigger id="client_id" className="w-full min-w-0 truncate">
                       <SelectValue placeholder={t('selectClient')} />
                     </SelectTrigger>
                     <SelectContent>
-                      {clients.map((c) => (
+                      {selectableClients(clients, [formData.client_id, invoice.client_id]).map((c) => (
                         <SelectItem key={c.id} value={c.id}>
                           {c.name}
                         </SelectItem>
@@ -392,6 +496,32 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                   />
                 </div>
 
+                <div className="sm:col-span-2 space-y-3 border-t pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label>{t('invoiceLines')}</Label>
+                    <Button type="button" size="sm" variant="outline" onClick={() => changeLines([...editLines,{description:'',amount:'',vat_rate:'0',is_vat_exempt:false}])}>{t('row')}</Button>
+                  </div>
+                  {contentLoading && <p role="status">{tc('loading')}</p>}
+                  {contentError && <p role="alert">{t('editLoadError')}</p>}
+                  <div aria-hidden="true" className="hidden md:grid grid-cols-[minmax(0,1fr)_100px_90px_36px] gap-2 text-xs text-muted-foreground">
+                    <span>{t('description')}</span><span>{t('amount')} · {formData.currency}</span><span>{t('vatRate')}</span><span />
+                  </div>
+                  {editLines.map((line,index) => <div key={line.id || `new-${index}`} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_44px] md:grid-cols-[minmax(0,1fr)_100px_90px_36px] items-end gap-2">
+                    <Input className="col-span-3 md:col-span-1" aria-label={`${t('description')} ${index+1}`} value={line.description} onChange={event => changeLines(editLines.map((row,i)=>i===index?{...row,description:event.target.value}:row))}/>
+                    <label className="space-y-1 text-xs text-muted-foreground"><span className="md:sr-only">{t('amount')} · {formData.currency}</span><Input type="number" step="0.01" aria-label={`${t('amount')} ${index+1}`} value={line.amount} onChange={event => changeLines(editLines.map((row,i)=>i===index?{...row,amount:event.target.value}:row))}/></label>
+                    <label className="space-y-1 text-xs text-muted-foreground"><span className="md:sr-only">{t('vatRate')}</span><Input type="number" step="any" min="0" max="100" aria-label={`${t('vatRate')} ${index+1}`} value={line.vat_rate} onChange={event => changeLines(editLines.map((row,i)=>i===index?{...row,vat_rate:event.target.value,is_vat_exempt:false}:row))}/></label>
+                    <Button type="button" size="icon" variant="ghost" className="w-[44px] md:w-9" aria-label={`${tc('delete')} ${index+1}`} onClick={()=>changeLines(editLines.filter((_,i)=>i!==index))}><Trash2 className="size-4"/></Button>
+                    {line.is_vat_exempt && <p className="col-span-3 text-xs text-muted-foreground">{t('editExemptLine')}</p>}
+                  </div>)}
+                  {overrideTotals && <div className="rounded-lg border p-3 text-sm space-y-2">
+                    <p>{t('correctedTotalsNotice')}</p>
+                    {editLines.length>0 && <Button type="button" variant="outline" size="sm" onClick={()=>{setOverrideTotals(false);applyCalculatedTotals(editLines)}}>{t('useLineTotals')}</Button>}
+                  </div>}
+                  <Label>{t('invoiceMessage')}</Label>
+                  <Textarea value={extra.notes} onChange={event=>{setDirty(true);setExtra({...extra,notes:event.target.value})}}/>
+                  <Label>{t('yourReference')}</Label>
+                  <Input value={extra.reference_person_override} onChange={event=>{setDirty(true);setExtra({...extra,reference_person_override:event.target.value})}}/>
+                </div>
                 <div className="space-y-1">
                   <Label htmlFor="subtotal">{t('netAmount')}</Label>
                   <div className="flex gap-2">
@@ -404,6 +534,7 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                       className="flex-1"
                       value={subtotalStr}
                       onChange={(e) => {
+                        setOverrideTotals(true)
                         setSubtotalStr(e.target.value)
                         const subtotal = parseFloat(e.target.value) || 0
                         // Mixed VAT: keep the existing VAT amount (can't derive from
@@ -419,9 +550,9 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                     />
                     <Select
                       value={formData.currency}
-                      onValueChange={(value) => setFormData({ ...formData, currency: value as SupportedCurrency })}
+                      onValueChange={changeCurrency}
                     >
-                      <SelectTrigger className="w-[90px]">
+                      <SelectTrigger className="w-[90px]" aria-label={tc('currency')}>
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -446,6 +577,7 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                     <Select
                       value={formData.vat_rate.toString()}
                       onValueChange={(value) => {
+                        setOverrideTotals(true)
                         const vat_rate = parseInt(value)
                         const vat_amount = round2((formData.subtotal * vat_rate) / 100)
                         const total = round2(formData.subtotal + vat_amount)
@@ -454,7 +586,7 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                         setFormData({ ...formData, vat_rate, vat_amount, total })
                       }}
                     >
-                      <SelectTrigger>
+                      <SelectTrigger id="vat_rate" className="w-full">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -476,7 +608,8 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                     placeholder="0"
                     value={vatAmountStr}
                     onChange={(e) => {
-                      setVatAmountStr(e.target.value)
+                      setOverrideTotals(true)
+                        setVatAmountStr(e.target.value)
                       const vat_amount = parseFloat(e.target.value) || 0
                       const total = round2(formData.subtotal + vat_amount)
                       setTotalStr(String(total))
@@ -495,7 +628,8 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                     placeholder="0"
                     value={totalStr}
                     onChange={(e) => {
-                      setTotalStr(e.target.value)
+                      setOverrideTotals(true)
+                        setTotalStr(e.target.value)
                       // Derive net + VAT from the total so they can never diverge.
                       // Mixed VAT: keep the net and put the delta in VAT (can't
                       // split by a single rate); otherwise back out net from rate.
@@ -515,7 +649,7 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                     value={formData.status}
                     onValueChange={(value) => setFormData({ ...formData, status: value })}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger id="status" className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -539,25 +673,39 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
                     />
                   </div>
                 )}
-              </div>
+                <details className="sm:col-span-2 rounded-lg border p-3">
+                  <summary className="min-h-[44px] content-center cursor-pointer font-medium">{t('previewCurrentInvoice')}</summary>
+                  <p className="text-sm text-muted-foreground mb-3">{t('previewCurrentHint')}</p>
+                  {(contentLoading || previewClientLoading) ? <p role="status">{tc('loading')}</p>
+                    : (contentError || previewClientError || !previewCompany || !previewClient || previewClient.id !== formData.client_id) ? <p role="alert">{t('editLoadError')}</p>
+                    : <div className="flex justify-center"><InvoicePreview
+                      company={previewCompany} client={previewClient} invoiceNumber={formData.invoice_number}
+                      invoiceDate={formData.invoice_date} dueDate={formData.due_date}
+                      lines={editLines.map(line=>({description:line.description,amount:Number(line.amount)||0,vat_rate:line.is_vat_exempt?0:Number(line.vat_rate)||0}))}
+                      subtotal={formData.subtotal} vatAmount={formData.vat_amount} total={formData.total} primaryVatRate={formData.vat_rate}
+                      referencePerson={extra.reference_person_override || previewClient.reference_person || ''} notes={extra.notes} reverseCharge={extra.reverse_charge}
+                      locale={previewClient.invoice_language || undefined} currency={formData.currency}
+                    /></div>}
+                </details>
+              </fieldset>
             </div>
           </div>
 
-          <DialogFooter className="flex justify-between pt-4 border-t">
+          <DialogFooter className="flex-row items-center justify-between sm:justify-between pt-3 border-t">
             <Button
               variant="ghost"
               className="text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
               onClick={() => setDeleteConfirmOpen(true)}
-              disabled={saving || deleting}
+              disabled={saving || deleting || converting}
             >
               <Trash2 className="h-4 w-4 mr-1" />
               {tc('delete')}
             </Button>
             <div className="flex gap-2">
-              <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
+              <Button variant="outline" onClick={() => requestClose(false)} disabled={saving || deleting || converting}>
                 {tc('cancel')}
               </Button>
-              <Button onClick={handleSave} disabled={saving}>
+              <Button onClick={handleSave} disabled={saving || converting || contentLoading || contentError}>
                 {saving ? (
                   <>
                     <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -572,6 +720,15 @@ export function EditInvoiceDialog({ invoice, open, onOpenChange, onSuccess, clie
         </DialogContent>
       </Dialog>
 
+      <ConfirmDialog open={navigationGuard.active} onOpenChange={next => { if (!next) navigationGuard.reject() }}
+        title={t('discardEditTitle')} description={t(saving || converting || deleting ? 'invoiceOperationInProgress' : 'discardEditDescription')}
+        confirmLabel={t('discardEdit')} cancelLabel={t('keepEditingInvoice')}
+        confirmDisabled={saving || converting || deleting} onConfirm={navigationGuard.accept} />
+      <ConfirmDialog open={discardOpen} onOpenChange={setDiscardOpen}
+        title={t('discardEditTitle')} description={t('discardEditDescription')}
+        confirmLabel={t('discardEdit')} cancelLabel={t('keepEditingInvoice')}
+        confirmDisabled={saving || deleting || converting}
+        onConfirm={() => { setDirty(false); setDiscardOpen(false); onOpenChange(false) }} />
       <ConfirmDialog
         open={deleteConfirmOpen}
         onOpenChange={setDeleteConfirmOpen}

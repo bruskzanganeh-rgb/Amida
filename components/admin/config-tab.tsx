@@ -11,6 +11,7 @@ import { useTranslations } from 'next-intl'
 type Props = {
   configValues: Record<string, string>
   setConfigValues: React.Dispatch<React.SetStateAction<Record<string, string>>>
+  canSave: boolean
   savingConfig: boolean
   onSave: () => void
 }
@@ -187,7 +188,7 @@ function TierSection({
   )
 }
 
-export function ConfigTab({ configValues, setConfigValues, savingConfig, onSave }: Props) {
+export function ConfigTab({ configValues, setConfigValues, savingConfig, canSave, onSave }: Props) {
   const t = useTranslations('admin')
   const tc = useTranslations('common')
 
@@ -260,7 +261,7 @@ export function ConfigTab({ configValues, setConfigValues, savingConfig, onSave 
         </CardContent>
       </Card>
 
-      <Button onClick={onSave} disabled={savingConfig}>
+      <Button onClick={onSave} disabled={savingConfig || !canSave}>
         {savingConfig && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
         {tc('save')}
       </Button>

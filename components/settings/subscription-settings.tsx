@@ -1,6 +1,10 @@
 'use client'
 
+import { applePurchaseOutcome, purchaseApplePlan, restoreApplePlan } from '@/lib/apple-purchase'
+
+import { PlanStatus } from '@/components/subscription/plan-status'
 import { useState, useEffect } from 'react'
+import useSWR from 'swr'
 import { useSearchParams } from 'next/navigation'
 import { useSubscription } from '@/lib/hooks/use-subscription'
 import { useCompany } from '@/lib/hooks/use-company'
@@ -27,6 +31,16 @@ import Link from 'next/link'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useFormatLocale } from '@/lib/hooks/use-format-locale'
 import { readJsonSafe } from '@/lib/http'
+import { currentBillingProvider } from '@/lib/subscription-provider'
+import { useApplePrices } from '@/lib/hooks/use-apple-prices'
+import { annualSavings,formatBillingPrice,type BillingPrices } from '@/lib/billing-prices'
+
+async function loadWebPrices(url: string): Promise<BillingPrices> {
+  const response = await fetch(url)
+  const prices = response.ok ? await readJsonSafe<BillingPrices>(response) : null
+  if (!prices) throw new Error('Prices unavailable')
+  return prices
+}
 
 export function SubscriptionSettings() {
   const t = useTranslations('subscription')
@@ -34,10 +48,11 @@ export function SubscriptionSettings() {
   const tToast = useTranslations('toast')
   const formatLocale = useFormatLocale()
 
-  const { subscription, usage, isPro, isTeam, limits, loading, refresh, syncWithStripe, storageQuota, tierConfig } =
+  const { subscription, usage, isPro, isTeam, limits, loading, loadError, refresh, syncWithStripe, storageQuota, tierConfig } =
     useSubscription()
   const { isOwner } = useCompany()
-  const isAppleSubscriber = subscription?.payment_provider === 'apple'
+  const provider = currentBillingProvider(subscription)
+  const isAppleSubscriber = provider === 'apple'
   const [upgrading, setUpgrading] = useState(false)
   const [changingPlan, setChangingPlan] = useState(false)
   const [cancelling, setCancelling] = useState(false)
@@ -45,6 +60,38 @@ export function SubscriptionSettings() {
   const [restoring, setRestoring] = useState(false)
   const [showCancelConfirm, setShowCancelConfirm] = useState(false)
   const [showDowngradeConfirm, setShowDowngradeConfirm] = useState<string | null>(null)
+  const [upgradeQuote, setUpgradeQuote] = useState<{ targetPrice?: string; interval: 'monthly' | 'yearly'; date: number; amount: number; currency: string; sourcePrice: string } | null>(null)
+  const nativeBilling = isNative() && provider !== 'stripe'
+  const appleManagedOnWeb = isAppleSubscriber && !isNative()
+  const webOffers = !nativeBilling && !appleManagedOnWeb && (
+    (!isPro && Boolean(process.env.NEXT_PUBLIC_STRIPE_PRO_MONTHLY_PRICE_ID)) || (isOwner && (!isTeam || provider === 'stripe'))
+  )
+  const { data: billingPrices, error: priceError, isValidating: loadingPrices, mutate: retryWebPrices } =
+    useSWR(webOffers ? '/api/stripe/prices' : null, loadWebPrices, { shouldRetryOnError: false })
+  const maxPrice = billingPrices?.['team-max-monthly']
+  const maxYearlyPrice = billingPrices?.['team-max-yearly']
+  const isMax = Boolean(subscription?.stripe_price_id && [maxPrice?.id,maxYearlyPrice?.id].includes(subscription.stripe_price_id))
+  const apple = useApplePrices(nativeBilling)
+  function priceFor(plan: 'pro' | 'team', interval: 'monthly' | 'yearly') {
+    return nativeBilling ? apple.prices?.[`amida_${plan}_${interval}`] : billingPrices?.[`${plan}-${interval}`]
+  }
+  function priceText(plan: 'pro' | 'team', interval: 'monthly' | 'yearly') {
+    if (nativeBilling) {
+      return apple.prices?.[`amida_${plan}_${interval}`]?.display ??
+        (apple.prices ? t('priceUnavailable') : tc('loading'))
+    }
+    const price = billingPrices?.[`${plan}-${interval}`]
+    return price ? formatBillingPrice(price, formatLocale) : loadingPrices ? tc('loading') : t('priceUnavailable')
+  }
+  function discount(plan: 'pro' | 'team') {
+    const monthly = priceFor(plan, 'monthly')
+    const yearly = priceFor(plan, 'yearly')
+    return monthly && yearly ? annualSavings(monthly, yearly) : 0
+  }
+  const missingApplePrice = nativeBilling && apple.prices && (
+    (!isPro && (!priceFor('pro','monthly') || !priceFor('pro','yearly'))) ||
+    (isOwner && !isTeam && (!priceFor('team','monthly') || !priceFor('team','yearly')))
+  )
   const searchParams = useSearchParams()
 
   // Sync subscription from Stripe after successful checkout
@@ -64,7 +111,7 @@ export function SubscriptionSettings() {
       })
 
       const data = await readJsonSafe<{ url?: string; error?: string }>(res)
-      if (data?.url) {
+      if (res.ok && data?.url) {
         window.location.href = data.url
       } else {
         throw new Error(data?.error || tToast('checkoutError'))
@@ -75,31 +122,40 @@ export function SubscriptionSettings() {
     }
   }
 
-  async function handleChangePlan(plan: 'pro' | 'team', interval: 'monthly' | 'yearly') {
+  async function handleChangePlan(plan: 'pro' | 'team' | 'team-max' | 'team-standard', interval: 'monthly' | 'yearly', quote?: { date: number; amount: number; currency: string; sourcePrice: string }) {
     setChangingPlan(true)
     try {
       const res = await fetch('/api/stripe/change-plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plan, interval }),
+        body: JSON.stringify({ plan, interval, ...(plan !== 'pro' && plan !== 'team-standard' ? quote ? {quote} : {preview:true} : {}) }),
       })
 
-      const data = await readJsonSafe<{ message?: string; error?: string; scheduled?: boolean }>(res)
+      const data = await readJsonSafe<{ message?: string; error?: string; scheduled?: boolean; quote?: {date:number;amount:number;currency:string;sourcePrice:string;targetPrice?:string}; paymentUrl?:string; paymentPending?:boolean }>(res)
       if (!res.ok) {
         // Surface backend's friendly message when present (e.g. block on
         // team→pro downgrade with extra members).
-        throw new Error(data?.message || data?.error || 'change_plan_failed')
+        throw new Error(data?.error === 'standard_seats_in_use' ? t('standardSeatsInUse') : data?.message || data?.error || 'change_plan_failed')
       }
 
+      if (data?.quote) {
+        setUpgradeQuote({ interval, ...data.quote })
+        return
+      }
+      if (data?.paymentPending && data.paymentUrl) {
+        window.location.href = data.paymentUrl
+        return
+      }
       if (data?.scheduled) {
         toast.success(t('downgradeScheduled'))
       } else {
         toast.success(t('changePlanSuccess'))
       }
-      refresh()
     } catch (err: unknown) {
       toast.error(err instanceof Error ? err.message : t('changePlanError'))
     } finally {
+      // Stripe may have changed state even when payment or the response failed.
+      refresh()
       setChangingPlan(false)
       setShowDowngradeConfirm(null)
     }
@@ -158,28 +214,15 @@ export function SubscriptionSettings() {
   async function handleAppleIAP(productId: string) {
     setUpgrading(true)
     try {
-      const { NativePurchases } = await import('@capgo/native-purchases')
-
-      const { transactionId } = await NativePurchases.purchaseProduct({
-        productIdentifier: productId,
-      })
-
-      // Validate with our server
-      const res = await fetch('/api/iap/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transactionId, productId }),
-      })
-
-      const data = await readJsonSafe<{ error?: string }>(res)
-      if (!res.ok) throw new Error(data?.error || 'Validation failed')
+      await purchaseApplePlan(productId)
 
       toast.success(t('upgradeSuccess'))
       refresh()
     } catch (err: unknown) {
-      // User cancelled purchase — not an error
-      if (err && typeof err === 'object' && 'message' in err && /cancel/i.test(String((err as Error).message))) {
-        setUpgrading(false)
+      const outcome = applePurchaseOutcome(err)
+      if (outcome === 'cancelled') return
+      if (outcome === 'pending') {
+        toast.info(t('appleApprovalPending'))
         return
       }
       toast.error(err instanceof Error ? err.message : tToast('checkoutError'))
@@ -191,16 +234,17 @@ export function SubscriptionSettings() {
   async function handleRestorePurchases() {
     setRestoring(true)
     try {
-      const { NativePurchases } = await import('@capgo/native-purchases')
-      await NativePurchases.restorePurchases()
+      await restoreApplePlan()
       toast.success(t('restoreSuccess'))
       refresh()
-    } catch {
-      toast.error(t('restoreError'))
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t('restoreError'))
     } finally {
       setRestoring(false)
     }
   }
+
+  if (loadError) return <PlanStatus error retry={refresh} />
 
   if (loading) {
     return (
@@ -229,7 +273,7 @@ export function SubscriptionSettings() {
               {isTeam ? (
                 <>
                   <Users className="h-3 w-3 mr-1" />
-                  {t('team')}
+                  {isMax ? 'Business Max' : t('team')}
                 </>
               ) : isPro ? (
                 <>
@@ -246,7 +290,7 @@ export function SubscriptionSettings() {
           {isPro ? (
             <div>
               <p className="text-sm text-muted-foreground mb-2">{isTeam ? t('teamAccess') : t('unlimitedAccess')}</p>
-              {subscription?.current_period_end && (
+              {subscription?.current_period_end && !subscription.pending_plan && !subscription.cancel_at_period_end && (
                 <p className="text-xs text-muted-foreground">
                   {t('renewsAt', { date: new Date(subscription.current_period_end).toLocaleDateString(formatLocale) })}
                 </p>
@@ -275,7 +319,7 @@ export function SubscriptionSettings() {
               )}
               {subscription?.cancel_at_period_end && (
                 <div className="mt-2">
-                  <p className="text-xs text-amber-600 dark:text-amber-400">{t('cancelledActiveUntil')}</p>
+                  <p className="text-xs text-amber-600 dark:text-amber-400">{subscription.current_period_end ? t('cancelledUntilDate', { date: new Date(subscription.current_period_end).toLocaleDateString(formatLocale, { dateStyle: 'long' }) }) : t('cancelledActiveUntil')}</p>
                   {isAppleSubscriber ? (
                     <Button
                       onClick={() => window.open('https://apps.apple.com/account/subscriptions', '_blank')}
@@ -421,14 +465,26 @@ export function SubscriptionSettings() {
         onConfirm={handleCancel}
       />
 
+      {appleManagedOnWeb && (
+        <div className="space-y-2">
+          <p className="text-sm text-muted-foreground">{t('appleManagesPlanChanges')}</p>
+          {!isPro && <Button variant="outline" asChild><a href="https://apps.apple.com/account/subscriptions">{t('manageInAppStore')}</a></Button>}
+        </div>
+      )}
+      {webOffers && priceError && !billingPrices && (
+        <Button variant="outline" size="sm" disabled={loadingPrices} onClick={() => void retryWebPrices()}>
+          {t('retryWebPrices')}
+        </Button>
+      )}
+      {missingApplePrice && <Button variant="outline" size="sm" onClick={apple.retry}>{t('retryPrices')}</Button>}
       {/* Pro upgrade cards (shown when not Pro) */}
-      {!isPro && (isNative() || process.env.NEXT_PUBLIC_STRIPE_PRO_MONTHLY_PRICE_ID) && (
+      {!appleManagedOnWeb && !isPro && (nativeBilling || process.env.NEXT_PUBLIC_STRIPE_PRO_MONTHLY_PRICE_ID) && (
         <div className="grid md:grid-cols-2 gap-4">
           <Card>
             <CardHeader className="pb-3">
               <CardTitle className="text-base">{t('proMonthly')}</CardTitle>
               <CardDescription>
-                <span className="text-2xl font-bold text-foreground">${tierConfig?.pro.priceMonthly ?? 0}</span>
+                <span className="text-2xl font-bold text-foreground">{priceText('pro','monthly')}</span>
                 <span className="text-muted-foreground"> {t('perMonth')}</span>
               </CardDescription>
             </CardHeader>
@@ -443,11 +499,11 @@ export function SubscriptionSettings() {
               </ul>
               <Button
                 onClick={() =>
-                  isNative()
+                  nativeBilling
                     ? handleAppleIAP('amida_pro_monthly')
                     : handleUpgrade(process.env.NEXT_PUBLIC_STRIPE_PRO_MONTHLY_PRICE_ID || '', 'pro')
                 }
-                disabled={upgrading}
+                disabled={upgrading || !priceFor('pro','monthly')}
                 className="w-full"
                 variant="outline"
               >
@@ -461,10 +517,10 @@ export function SubscriptionSettings() {
             <CardHeader className="pb-3">
               <div className="flex items-center justify-between">
                 <CardTitle className="text-base">{t('proYearly')}</CardTitle>
-                <Badge className="text-[10px]">{t('save15')}</Badge>
+                {discount('pro')>0 && <Badge className="text-[10px]">{t('savePercent',{percent:discount('pro')})}</Badge>}
               </div>
               <CardDescription>
-                <span className="text-2xl font-bold text-foreground">${tierConfig?.pro.priceYearly ?? 0}</span>
+                <span className="text-2xl font-bold text-foreground">{priceText('pro','yearly')}</span>
                 <span className="text-muted-foreground"> {t('perYear')}</span>
               </CardDescription>
             </CardHeader>
@@ -479,11 +535,11 @@ export function SubscriptionSettings() {
               </ul>
               <Button
                 onClick={() =>
-                  isNative()
+                  nativeBilling
                     ? handleAppleIAP('amida_pro_yearly')
                     : handleUpgrade(process.env.NEXT_PUBLIC_STRIPE_PRO_YEARLY_PRICE_ID || '', 'pro')
                 }
-                disabled={upgrading}
+                disabled={upgrading || !priceFor('pro','yearly')}
                 className="w-full"
               >
                 {upgrading ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
@@ -495,7 +551,7 @@ export function SubscriptionSettings() {
       )}
 
       {/* Team upgrade cards (shown to owners who are not on Team plan) */}
-      {isOwner && !isTeam && (
+      {!appleManagedOnWeb && isOwner && !isTeam && (
         <div>
           <h3 className="text-sm font-medium text-muted-foreground mb-3">{t('teamPlanTitle')}</h3>
           <div className="grid md:grid-cols-2 gap-4">
@@ -506,7 +562,7 @@ export function SubscriptionSettings() {
                   {t('teamMonthly')}
                 </CardTitle>
                 <CardDescription>
-                  <span className="text-2xl font-bold text-foreground">${tierConfig?.team.priceMonthly ?? 0}</span>
+                  <span className="text-2xl font-bold text-foreground">{priceText('team','monthly')}</span>
                   <span className="text-muted-foreground"> {t('perMonth')}</span>
                 </CardDescription>
               </CardHeader>
@@ -521,13 +577,13 @@ export function SubscriptionSettings() {
                 </ul>
                 <Button
                   onClick={() =>
-                    isNative()
+                    nativeBilling
                       ? handleAppleIAP('amida_team_monthly')
-                      : subscription?.stripe_subscription_id
+                      : provider === 'stripe'
                         ? handleChangePlan('team', 'monthly')
                         : handleUpgrade(process.env.NEXT_PUBLIC_STRIPE_TEAM_MONTHLY_PRICE_ID || '', 'team')
                   }
-                  disabled={upgrading || changingPlan}
+                  disabled={upgrading || changingPlan || !priceFor('team','monthly')}
                   className="w-full"
                   variant="outline"
                 >
@@ -544,10 +600,10 @@ export function SubscriptionSettings() {
                     <Users className="h-4 w-4" />
                     {t('teamYearly')}
                   </CardTitle>
-                  <Badge className="text-[10px]">{t('save15')}</Badge>
+                  {discount('team')>0 && <Badge className="text-[10px]">{t('savePercent',{percent:discount('team')})}</Badge>}
                 </div>
                 <CardDescription>
-                  <span className="text-2xl font-bold text-foreground">${tierConfig?.team.priceYearly ?? 0}</span>
+                  <span className="text-2xl font-bold text-foreground">{priceText('team','yearly')}</span>
                   <span className="text-muted-foreground"> {t('perYear')}</span>
                 </CardDescription>
               </CardHeader>
@@ -562,13 +618,13 @@ export function SubscriptionSettings() {
                 </ul>
                 <Button
                   onClick={() =>
-                    isNative()
+                    nativeBilling
                       ? handleAppleIAP('amida_team_yearly')
-                      : subscription?.stripe_subscription_id
+                      : provider === 'stripe'
                         ? handleChangePlan('team', 'yearly')
                         : handleUpgrade(process.env.NEXT_PUBLIC_STRIPE_TEAM_YEARLY_PRICE_ID || '', 'team')
                   }
-                  disabled={upgrading || changingPlan}
+                  disabled={upgrading || changingPlan || !priceFor('team','yearly')}
                   className="w-full"
                 >
                   {upgrading || changingPlan ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
@@ -602,6 +658,35 @@ export function SubscriptionSettings() {
             </Link>
           </div>
         </div>
+      )}
+
+      {isTeam && isOwner && provider === 'stripe' && !isNative() && maxPrice && !isMax && !subscription?.pending_plan && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Business Max</CardTitle>
+            <CardDescription>{t('maxMonthlySeats', {amount: formatBillingPrice(maxPrice, formatLocale)})}</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="flex flex-wrap gap-2">
+              <Button disabled={changingPlan} onClick={() => handleChangePlan('team-max', 'monthly')}>{t('reviewMaxUpgrade')} · {t('perMonth')}</Button>
+              {maxYearlyPrice && <Button variant="outline" disabled={changingPlan} onClick={() => handleChangePlan('team-max', 'yearly')}>{formatBillingPrice(maxYearlyPrice, formatLocale)} {t('perYear')}</Button>}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {isMax && isOwner && provider === 'stripe' && !isNative() && !subscription?.pending_plan && (
+        <Card>
+          <CardHeader>
+            <CardTitle>{t('switchToStandard')}</CardTitle>
+            <CardDescription>{t('standardRenewalTerms', {amount:priceText('team','monthly')})}</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Button variant="outline" disabled={changingPlan || !priceFor('team','monthly')} onClick={() => setShowDowngradeConfirm('standard')}>
+              {t('switchToStandard')}
+            </Button>
+          </CardContent>
+        </Card>
       )}
 
       {/* Downgrade to Pro (shown to Team users, Stripe only — Apple manages downgrades in iOS Settings) */}
@@ -646,11 +731,13 @@ export function SubscriptionSettings() {
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-3">
                 <Info className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                <p className="text-sm text-amber-800 dark:text-amber-300">{t('pendingDowngradeNotice')}</p>
+                <p className="text-sm text-amber-800 dark:text-amber-300">{subscription.pending_plan === 'team-standard-preparing' ? t('standardPreparing') :
+                subscription.pending_plan === 'team-standard' ? t('standardScheduled', {date:new Date(subscription.current_period_end!).toLocaleDateString(formatLocale,{dateStyle:'long'})}) :
+                subscription.current_period_end ? t('pendingDowngradeDate', { date: new Date(subscription.current_period_end).toLocaleDateString(formatLocale, { dateStyle: 'long' }) }) : t('pendingDowngradeNotice')}</p>
               </div>
-              <Button variant="outline" size="sm" onClick={handleCancelDowngrade} disabled={changingPlan}>
+              <Button variant="outline" size="sm" onClick={subscription.pending_plan === 'team-standard-preparing' ? () => handleChangePlan('team-standard','monthly') : handleCancelDowngrade} disabled={changingPlan}>
                 {changingPlan ? <Loader2 className="h-3 w-3 animate-spin mr-2" /> : null}
-                {tc('cancel')}
+                {subscription.pending_plan === 'team-standard-preparing' ? tc('retry') : subscription.pending_plan === 'team-standard' ? t('keepMax') : t('keepBusiness')}
               </Button>
             </div>
           </CardContent>
@@ -658,15 +745,24 @@ export function SubscriptionSettings() {
       )}
 
       <ConfirmDialog
+        open={!!upgradeQuote}
+        onOpenChange={open => { if (!open) setUpgradeQuote(null) }}
+        title={upgradeQuote?.targetPrice ? 'Business Max' : upgradeQuote ? t(upgradeQuote.interval === 'yearly' ? 'teamYearly' : 'teamMonthly') : t('upgradePaymentTitle')}
+        description={upgradeQuote?.targetPrice && maxPrice ? t(upgradeQuote.interval==='yearly' ? 'confirmMaxYearlyUpgrade' : 'confirmMaxUpgrade', {amount: formatBillingPrice(upgradeQuote,formatLocale), monthly: formatBillingPrice((upgradeQuote.interval==='yearly' ? maxYearlyPrice : maxPrice) ?? maxPrice,formatLocale)}) : upgradeQuote ? t('upgradePaymentDescription', { amount: formatBillingPrice(upgradeQuote,formatLocale) }) : ''}
+        confirmLabel={t('upgradePaymentConfirm')}
+        onConfirm={() => { if (upgradeQuote) void handleChangePlan(upgradeQuote.targetPrice ? 'team-max' : 'team', upgradeQuote.interval, upgradeQuote) }}
+      />
+      <ConfirmDialog
         open={!!showDowngradeConfirm}
         onOpenChange={(open) => {
           if (!open) setShowDowngradeConfirm(null)
         }}
-        title={t('downgradeConfirmTitle')}
-        description={t('downgradeConfirmDesc')}
+        title={showDowngradeConfirm === 'standard' ? t('switchToStandard') : t('downgradeConfirmTitle')}
+        description={showDowngradeConfirm === 'standard' ? t('standardRenewalTerms',{amount:priceText('team','monthly')}) : t('downgradeConfirmDesc')}
         confirmLabel={t('downgrade')}
         onConfirm={() => {
-          if (showDowngradeConfirm) handleChangePlan('pro', showDowngradeConfirm as 'monthly' | 'yearly')
+          if (showDowngradeConfirm === 'standard') void handleChangePlan('team-standard','monthly')
+          else if (showDowngradeConfirm) void handleChangePlan('pro', showDowngradeConfirm as 'monthly' | 'yearly')
         }}
       />
     </div>

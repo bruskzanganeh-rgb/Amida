@@ -4,6 +4,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 // Mocks — must be declared before imports
 // ---------------------------------------------------------------------------
 
+vi.mock('@/lib/account-deletion-server', () => ({ deleteAccountSafely: vi.fn().mockResolvedValue('complete') }))
+vi.mock('@/lib/account-deletion-billing', () => ({ inspectDeletionBilling: vi.fn().mockResolvedValue(undefined) }))
+
 vi.mock('@/lib/supabase/server', () => ({
   createClient: vi.fn(),
 }))
@@ -352,19 +355,19 @@ describe('GET /api/expenses/supplier-categories', () => {
 
 describe('findBestMatch', () => {
   it('returns exact match', async () => {
-    const { findBestMatch } = await import('@/app/api/expenses/supplier-categories/route')
+    const { findBestMatch } = await import('@/lib/suppliers/category-matching')
     const mapping = { spotify: { category: 'software', currency: 'SEK', count: 5 } }
     expect(findBestMatch('Spotify', mapping)).toEqual(mapping.spotify)
   })
 
   it('returns partial match', async () => {
-    const { findBestMatch } = await import('@/app/api/expenses/supplier-categories/route')
+    const { findBestMatch } = await import('@/lib/suppliers/category-matching')
     const mapping = { spotify: { category: 'software', currency: 'SEK', count: 5 } }
     expect(findBestMatch('Spotify AB', mapping)).toEqual(mapping.spotify)
   })
 
   it('returns null when no match', async () => {
-    const { findBestMatch } = await import('@/app/api/expenses/supplier-categories/route')
+    const { findBestMatch } = await import('@/lib/suppliers/category-matching')
     expect(findBestMatch('Unknown', {})).toBeNull()
   })
 })
@@ -482,7 +485,9 @@ describe('GET /api/config/tiers', () => {
     const adminClient = {
       from: vi.fn().mockReturnValue({
         select: vi.fn().mockReturnValue({
-          or: vi.fn().mockResolvedValue({ data: [{ key: 'free_invoice_limit', value: '5' }] }),
+          or: vi.fn().mockResolvedValue({ data: ['free', 'pro', 'team'].flatMap(plan =>
+            ['invoice_limit', 'receipt_scan_limit', 'email_send_limit', 'storage_mb'].map(suffix => ({ key: `${plan}_${suffix}`, value: plan === 'free' ? '5' : '0' }))
+          ), error: null }),
         }),
       }),
     }
@@ -491,9 +496,28 @@ describe('GET /api/config/tiers', () => {
     const { GET } = await import('@/app/api/config/tiers/route')
     const res = await GET()
     const body = await res.json()
+    expect(res.status).toBe(200)
     expect(body.free).toBeDefined()
     expect(body.pro).toBeDefined()
     expect(body.team).toBeDefined()
+  })
+
+  it.each([undefined, '-1', 'invalid', '1.5'])('rejects missing or invalid limits (%s)', async value => {
+    const data = ['free', 'pro', 'team'].flatMap(plan =>
+      ['invoice_limit', 'receipt_scan_limit', 'email_send_limit', 'storage_mb'].map(suffix => ({
+        key: `${plan}_${suffix}`, value: '5',
+      })),
+    ).filter(row => row.key !== 'team_storage_mb')
+    if (value !== undefined) data.push({ key: 'team_storage_mb', value })
+    vi.mocked(createAdminClient).mockReturnValue({
+      from: vi.fn().mockReturnValue({ select: vi.fn().mockReturnValue({
+        or: vi.fn().mockResolvedValue({ data, error: null }),
+      }) }),
+    } as never)
+    const { GET } = await import('@/app/api/config/tiers/route')
+    const res = await GET()
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: 'Failed to load tier config' })
   })
 
   it('returns 500 on error', async () => {
@@ -760,6 +784,18 @@ describe('POST /api/client-error', () => {
     expect(res.status).toBe(400)
   })
 
+  it('reports a storage failure when the error could not be recorded', async () => {
+    vi.mocked(createClient).mockResolvedValue(mockAuthClient() as never)
+    const insert = vi.fn().mockResolvedValue({ error: { message: 'Storage unavailable' } })
+    vi.mocked(createAdminClient).mockReturnValue({ from: () => ({ insert }) } as never)
+    const { POST } = await import('@/app/api/client-error/route')
+    const response = await POST(new Request('http://localhost/api/client-error', {
+      method: 'POST',
+      body: JSON.stringify({ message: 'Test error' }),
+    }) as never)
+    expect(response.status).toBe(500)
+  })
+
   it('logs error and returns ok', async () => {
     const client = mockAuthClient()
     vi.mocked(createClient).mockResolvedValue(client as never)
@@ -794,11 +830,11 @@ describe('DELETE /api/account', () => {
     vi.mocked(createClient).mockResolvedValue(client as never)
 
     const { DELETE } = await import('@/app/api/account/route')
-    const res = await DELETE()
+    const res = await DELETE(new Request('http://localhost/api/account', {method:'DELETE'}))
     expect(res.status).toBe(401)
   })
 
-  it('deletes user data and auth user on happy path (no company)', async () => {
+  it('delegates an eligible account to the durable deletion workflow', async () => {
     const client = mockAuthClient()
     vi.mocked(createClient).mockResolvedValue(client as never)
 
@@ -811,10 +847,12 @@ describe('DELETE /api/account', () => {
     vi.mocked(createAdminClient).mockReturnValue(adminClient as never)
 
     const { DELETE } = await import('@/app/api/account/route')
-    const res = await DELETE()
+    const res = await DELETE(new Request('http://localhost/api/account', {method:'DELETE'}))
     const body = await res.json()
     expect(body.ok).toBe(true)
-    expect(adminDeleteUser).toHaveBeenCalledWith('user-1')
+    const { deleteAccountSafely } = await import('@/lib/account-deletion-server')
+    expect(deleteAccountSafely).toHaveBeenCalledWith(adminClient, 'user-1', process.env.NEXT_PUBLIC_SUPABASE_URL, false)
+    expect(adminDeleteUser).not.toHaveBeenCalled()
   })
 })
 
@@ -830,7 +868,7 @@ describe('GET /api/storage/quota', () => {
     vi.mocked(createClient).mockResolvedValue(client as never)
 
     const { GET } = await import('@/app/api/storage/quota/route')
-    const res = await GET()
+    const res = await GET(new Request('http://localhost/api/storage/quota'))
     expect(res.status).toBe(401)
   })
 
@@ -845,7 +883,7 @@ describe('GET /api/storage/quota', () => {
     } as never)
 
     const { GET } = await import('@/app/api/storage/quota/route')
-    const res = await GET()
+    const res = await GET(new Request('http://localhost/api/storage/quota'))
     const body = await res.json()
     expect(body.usedBytes).toBe(5000)
     expect(body.plan).toBe('free')
@@ -884,6 +922,35 @@ describe('POST /api/session/heartbeat', () => {
     const body = await res.json()
     expect(body.session_id).toBe('session-1')
     expect(body.status).toBe('updated')
+  })
+
+  it('does not report success or create another session after a history read error', async () => {
+    vi.mocked(createClient).mockResolvedValue(mockAuthClient() as never)
+    const ch = chainMock(null, { message: 'Unavailable' })
+    vi.mocked(createAdminClient).mockReturnValue({ from: vi.fn().mockReturnValue(ch) } as never)
+    const { POST } = await import('@/app/api/session/heartbeat/route')
+    const res = await POST(new Request('http://localhost/api/session/heartbeat', { method: 'POST' }))
+    expect(res.status).toBe(503)
+    expect(ch.insert).not.toHaveBeenCalled()
+    expect(ch.update).not.toHaveBeenCalled()
+  })
+
+  it.each(['update-error','update-empty','stale-error','insert-error','insert-empty'])('does not claim a session was saved after %s', async outcome => {
+    vi.mocked(createClient).mockResolvedValue(mockAuthClient() as never)
+    let calls = 0
+    const from = vi.fn().mockImplementation(() => {
+      calls++
+      if (calls === 1) return chainMock(outcome.startsWith('update-') ? { id: 'existing-session' } : null)
+      if (outcome.startsWith('update-')) return chainMock(null, outcome === 'update-error' ? { message: 'Unavailable' } : null)
+      if (calls === 2) return chainMock(null, outcome === 'stale-error' ? { message: 'Unavailable' } : null)
+      return chainMock(null, outcome === 'insert-error' ? { message: 'Unavailable' } : null)
+    })
+    vi.mocked(createAdminClient).mockReturnValue({ from } as never)
+    const { POST } = await import('@/app/api/session/heartbeat/route')
+    const res = await POST(new Request('http://localhost/api/session/heartbeat', { method: 'POST' }))
+    expect(res.status).toBe(503)
+    expect(await res.json()).not.toHaveProperty('session_id')
+    if (outcome === 'stale-error') expect(from).toHaveBeenCalledTimes(2)
   })
 
   it('creates new session when none active', async () => {
@@ -1057,7 +1124,7 @@ describe('POST /api/usage/increment', () => {
     const res = await POST(req)
     const body = await res.json()
     expect(body.ok).toBe(true)
-    expect(incrementUsage).toHaveBeenCalledWith('user-1', 'invoice')
+    expect(incrementUsage).toHaveBeenCalledWith('user-1', 'invoice', undefined)
   })
 })
 
@@ -1110,39 +1177,8 @@ describe('POST /api/onboarding/complete', () => {
       },
     } as never)
 
-    let callCount = 0
     const adminClient = {
-      from: vi.fn().mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          // existingMembership lookup -> null (no existing)
-          return chainMock(null, null)
-        }
-        if (callCount === 2) {
-          // company insert -> returns new company
-          return chainMock({ id: 'comp-1' }, null)
-        }
-        if (callCount === 3) {
-          // company_members insert
-          return chainMock(null, null)
-        }
-        if (callCount === 4) {
-          // company_members update (full_name)
-          return chainMock(null, null)
-        }
-        if (callCount === 5) {
-          // company_settings upsert
-          const ch = chainMock(null, null)
-          ch.upsert = vi.fn().mockResolvedValue({ error: null })
-          return ch
-        }
-        if (callCount === 6) {
-          // subscription lookup -> null (no existing)
-          return chainMock(null, null)
-        }
-        // subscription insert + any remaining calls
-        return chainMock(null, null)
-      }),
+      rpc: vi.fn().mockResolvedValue({ data: { ok: true, replayed: false }, error: null }),
     }
     vi.mocked(createAdminClient).mockReturnValue(adminClient as never)
 
@@ -1153,6 +1189,11 @@ describe('POST /api/onboarding/complete', () => {
     })
     const res = await POST(req)
     const body = await res.json()
+    expect(res.status).toBe(200)
+    expect(adminClient.rpc).toHaveBeenCalledWith('complete_onboarding', {
+      p_user_id: 'user-1',
+      p_payload: { full_name: 'Test User', locale: 'sv', company_info: { company_name: 'Test AB' } },
+    })
     expect(body.ok).toBe(true)
   })
 })
@@ -1329,6 +1370,7 @@ describe('GET /api/calendar/feed', () => {
         if (callCount === 2) {
           return chainMock({ company_id: 'c1' })
         }
+        if (callCount === 3) return chainMock({ gig_visibility: 'shared' })
         return chainMock([], null)
       }),
     }
@@ -1350,7 +1392,7 @@ describe('GET /api/calendar/feed', () => {
         if (callCount === 1) {
           return chainMock({ calendar_token: 'tok', locale: 'sv', timezone: 'Unknown/Zone' })
         }
-        if (callCount === 2) return chainMock(null) // no membership
+        if (callCount === 2) return chainMock({ company_id: 'c1' }) // active member
         // gigs
         return chainMock([], null)
       }),
@@ -1636,7 +1678,7 @@ describe('POST /api/settings/test-email', () => {
       }),
     }
     vi.mocked(createAdminClient).mockReturnValue(adminClient as never)
-    mockResendSend.mockResolvedValue({ id: 'msg-1' })
+    mockResendSend.mockResolvedValue({ data: { id: 'msg-1' }, error: null })
 
     const { POST } = await import('@/app/api/settings/test-email/route')
     const req = new Request('http://localhost/api/settings/test-email', {
@@ -1650,7 +1692,11 @@ describe('POST /api/settings/test-email', () => {
     expect(mockResendSend).toHaveBeenCalled()
   })
 
-  it('uses default from email when not configured', async () => {
+  it.each([
+    [{ data: { id: 'msg-2' }, error: null }, 200],
+    [{ data: null, error: { message: 'Sender unavailable' } }, 502],
+    [{ data: {}, error: null }, 502],
+  ] as const)('handles the provider response with the default sender (%j)', async (result, status) => {
     const client = mockAuthClient()
     vi.mocked(createClient).mockResolvedValue(client as never)
 
@@ -1663,7 +1709,7 @@ describe('POST /api/settings/test-email', () => {
       }),
     }
     vi.mocked(createAdminClient).mockReturnValue(adminClient as never)
-    mockResendSend.mockResolvedValue({ id: 'msg-2' })
+    mockResendSend.mockResolvedValue(result)
 
     const { POST } = await import('@/app/api/settings/test-email/route')
     const req = new Request('http://localhost/api/settings/test-email', {
@@ -1672,7 +1718,9 @@ describe('POST /api/settings/test-email', () => {
     })
     const res = await POST(req as never)
     const body = await res.json()
-    expect(body.success).toBe(true)
+    expect(res.status).toBe(status)
+    expect(Boolean(body.success)).toBe(status === 200)
+    expect(mockResendSend).toHaveBeenCalledWith(expect.objectContaining({from:'Amida <noreply@babalisk.com>'}))
   })
 
   it('returns 500 when Resend throws', async () => {
@@ -1746,4 +1794,23 @@ describe('GET /api/settings/ai-usage', () => {
     expect(body.totalCalls).toBe(1)
     expect(body.period).toBe('7d')
   })
+})
+
+
+describe('Calendar active membership gate', () => {
+  it.each([[null, null, 403], [null, { message: 'unavailable' }, 503]])(
+    'blocks calendar reads without verified membership', async (data, error, status) => {
+      const membership = chainMock(data, error)
+      const from = vi.fn().mockImplementation((table: string) => table === 'company_settings'
+        ? chainMock({ calendar_token: 'tok', locale: 'en', timezone: 'Europe/Stockholm' }) : membership)
+      vi.mocked(createAdminClient).mockReturnValue({ from } as never)
+      const { GET } = await import('@/app/api/calendar/feed/route')
+      const { NextRequest } = await import('next/server')
+      for (const scope of ['personal', 'shared']) {
+        const response = await GET(new NextRequest(`http://localhost/api/calendar/feed?user=u1&token=tok&scope=${scope}`))
+        expect(response.status).toBe(status)
+      }
+      expect(membership.is).toHaveBeenCalledWith('removed_at', null)
+      expect(from).not.toHaveBeenCalledWith('gigs')
+    })
 })

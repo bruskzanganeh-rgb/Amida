@@ -46,11 +46,11 @@ export function buildAllTiers(config: Record<string, string>) {
 }
 
 export function isPro(plan: string | undefined, status: string | undefined): boolean {
-  return (plan === 'pro' || plan === 'team') && status === 'active'
+  return (plan === 'pro' || plan === 'team') && (status === 'active' || status === 'trialing')
 }
 
 export function isTeam(plan: string | undefined, status: string | undefined): boolean {
-  return plan === 'team' && status === 'active'
+  return plan === 'team' && (status === 'active' || status === 'trialing')
 }
 
 export function resolvePlan(plan: string | undefined, status: string | undefined): Plan {

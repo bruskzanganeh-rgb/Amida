@@ -212,17 +212,10 @@ describe('getRate', () => {
     expect(mockFetch).toHaveBeenCalledWith('/api/exchange-rate?from=EUR&to=SEK&date=2025-03-15')
   })
 
-  it('falls back to closest historical rate when API fails', async () => {
+  it('re-reads only the requested date if the API response fails', async () => {
     // First from() call → cache miss; second from() call → fallback hit
-    let callCount = 0
-    mockFrom.mockImplementation(() => {
-      callCount++
-      if (callCount === 1) {
-        return createChainMock({ data: null, error: { code: 'PGRST116' } }).chain
-      }
-      // Fallback query returns a rate
-      return createChainMock({ data: { rate: 11.0 }, error: null }).chain
-    })
+    const retry = createChainMock({ data: { rate: 11.0 }, error: null }).chain
+    mockFrom.mockReturnValueOnce(createChainMock({ data: null, error: null }).chain).mockReturnValueOnce(retry)
 
     mockFetch.mockResolvedValue({
       ok: false,
@@ -231,6 +224,9 @@ describe('getRate', () => {
 
     const rate = await getRate('EUR', 'SEK', '2025-03-15')
     expect(rate).toBe(11.0)
+    expect(retry.eq).toHaveBeenCalledWith('date', '2025-03-15')
+    expect(retry.eq).toHaveBeenCalledWith('source', 'frankfurter_verified_v1')
+    expect(retry.lte).not.toHaveBeenCalled()
   })
 
   it('throws when API fails and no fallback rate exists', async () => {
@@ -330,5 +326,34 @@ describe('getRateServer', () => {
     })
 
     await expect(getRateServer('EUR', 'SEK', '1900-01-01')).rejects.toThrow('Failed to fetch exchange rate: Not Found')
+  })
+})
+
+describe('invalid cached rates', () => {
+  it.each([0, -1, NaN, Infinity, 'bad'])('never returns invalid cache/fallback %s', async rate => {
+    mockFrom.mockReset();mockFetch.mockReset()
+    mockFrom.mockReturnValue(createChainMock({data:{rate},error:null}).chain)
+    mockFetch.mockResolvedValue({ok:false,statusText:'unavailable'})
+    await expect(getRate('EUR','SEK','2026-12-01')).rejects.toThrow('No exchange rate available')
+  })
+})
+
+describe('future estimate cache date', () => {
+  it('keys requests and cache writes by today, then advances the key next day', async () => {
+    vi.useFakeTimers()
+    try {
+      for (const day of ['2026-12-04','2026-12-05']) {
+        vi.setSystemTime(new Date(day+'T12:00:00Z'))
+        mockFrom.mockReset();mockFetch.mockReset()
+        const {chain,upsertFn}=createChainMock({data:null,error:null})
+        mockFrom.mockReturnValue(chain)
+        mockFetch.mockResolvedValue({ok:true,json:async()=>({rate:11})})
+        expect(await getRate('EUR','SEK','2027-01-15')).toBe(11)
+        expect(chain.eq).toHaveBeenCalledWith('date',day)
+        expect(mockFetch).toHaveBeenCalledWith(`/api/exchange-rate?from=EUR&to=SEK&date=${day}`)
+        expect(upsertFn).not.toHaveBeenCalled()
+        expect(chain.eq).toHaveBeenCalledWith('source','frankfurter_verified_v1')
+      }
+    } finally { vi.useRealTimers() }
   })
 })

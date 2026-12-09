@@ -92,10 +92,10 @@ type Stats = {
   totalUsers: number
   proUsers: number
   freeUsers: number
-  mrr: number
-  arr: number
-  monthlySubscribers: number
-  yearlySubscribers: number
+  mrr: number | null
+  arr: number | null
+  monthlySubscribers: number | null
+  yearlySubscribers: number | null
   adminSetPro: number
   totalImpressions: number
 }
@@ -116,10 +116,10 @@ type ConfigEntry = {
 
 type StripeData = {
   metrics: {
-    mrr: number
-    arr: number
-    monthlyCount: number
-    yearlyCount: number
+    mrr: number | null
+    arr: number | null
+    monthlyCount: number | null
+    yearlyCount: number | null
     adminSetCount: number
     activePro: number
     cancelingCount: number
@@ -167,6 +167,8 @@ export default function AdminPage() {
 
   // Config
   const [configValues, setConfigValues] = useState<Record<string, string>>({})
+  const [savedConfig, setSavedConfig] = useState<Record<string, string> | null>(null)
+  const [configLoadFailed, setConfigLoadFailed] = useState(false)
   const [savingConfig, setSavingConfig] = useState(false)
 
   async function checkAdmin() {
@@ -258,20 +260,6 @@ export default function AdminPage() {
       if (statsData) setStats(statsData)
     }
 
-    // Config
-    const configRes = await fetch('/api/admin/config')
-    if (configRes.ok) {
-      const parsed = await readJsonSafe<{ config?: ConfigEntry[] }>(configRes)
-      const config = parsed?.config
-      if (config) {
-        const map: Record<string, string> = {}
-        config.forEach((c: ConfigEntry) => {
-          map[c.key] = c.value
-        })
-        setConfigValues(map)
-      }
-    }
-
     // Stripe
     const stripeRes = await fetch('/api/admin/stripe')
     if (stripeRes.ok) {
@@ -285,17 +273,44 @@ export default function AdminPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only: checkAdmin loads initial data once
   }, [])
 
+  async function loadConfig() {
+    setConfigLoadFailed(false)
+    try {
+      const response = await fetch('/api/admin/config')
+      if (!response.ok) throw new Error('Config unavailable')
+      const result = await readJsonSafe<{ config: ConfigEntry[] }>(response)
+      if (!Array.isArray(result?.config)) throw new Error('Invalid config')
+      const values = Object.fromEntries(result.config.map(({ key, value }) => [key, value]))
+      setConfigValues(values)
+      setSavedConfig(values)
+    } catch {
+      setConfigLoadFailed(true)
+    }
+  }
+
+  useEffect(() => {
+    if (isAdmin && currentTab === 'config' && savedConfig === null) void loadConfig()
+  }, [isAdmin, currentTab, savedConfig])
+
   async function handleSaveConfig() {
+    if (!savedConfig || savingConfig) return
+    const changes = Object.entries(configValues).filter(([key, value]) => savedConfig[key] !== value)
+    if (!changes.length) return
     setSavingConfig(true)
-    for (const [key, value] of Object.entries(configValues)) {
-      await fetch('/api/admin/config', {
+    try {
+      const response = await fetch('/api/admin/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key, value }),
+        body: JSON.stringify(changes.map(([key, value]) => ({ key, value }))),
       })
+      if (!response.ok) throw new Error('Save failed')
+      setSavedConfig({ ...configValues })
+      toast.success(t('savedConfig'))
+    } catch {
+      toast.error(t('configSaveFailed'))
+    } finally {
+      setSavingConfig(false)
     }
-    toast.success(t('savedConfig'))
-    setSavingConfig(false)
   }
 
   if (loading) {
@@ -323,40 +338,40 @@ export default function AdminPage() {
         <Tabs value={currentTab} onValueChange={handleTabChange}>
           <TabsList>
             <TabsTrigger value="organizations" className="gap-1.5">
-              <Building2 className="h-4 w-4" />
-              <span className="hidden sm:inline">{t('companies')}</span>
+              <Building2 className="hidden h-4 w-4 sm:block" />
+              <span className="inline">{t('companies')}</span>
             </TabsTrigger>
             <TabsTrigger value="sponsors" className="gap-1.5">
-              <Award className="h-4 w-4" />
-              <span className="hidden sm:inline">{t('sponsors')}</span>
+              <Award className="hidden h-4 w-4 sm:block" />
+              <span className="inline">{t('sponsors')}</span>
             </TabsTrigger>
             <TabsTrigger value="stats" className="gap-1.5">
-              <TrendingUp className="h-4 w-4" />
-              <span className="hidden sm:inline">{t('statistics')}</span>
+              <TrendingUp className="hidden h-4 w-4 sm:block" />
+              <span className="inline">{t('statistics')}</span>
             </TabsTrigger>
             <TabsTrigger value="stripe" className="gap-1.5">
-              <CreditCard className="h-4 w-4" />
-              <span className="hidden sm:inline">{t('stripe')}</span>
+              <CreditCard className="hidden h-4 w-4 sm:block" />
+              <span className="inline">{t('stripe')}</span>
             </TabsTrigger>
             <TabsTrigger value="audit" className="gap-1.5">
-              <ScrollText className="h-4 w-4" />
-              <span className="hidden sm:inline">{t('audit')}</span>
+              <ScrollText className="hidden h-4 w-4 sm:block" />
+              <span className="inline">{t('audit')}</span>
             </TabsTrigger>
             <TabsTrigger value="sessions" className="gap-1.5">
-              <Activity className="h-4 w-4" />
-              <span className="hidden sm:inline">{t('sessions')}</span>
+              <Activity className="hidden h-4 w-4 sm:block" />
+              <span className="inline">{t('sessions')}</span>
             </TabsTrigger>
             <TabsTrigger value="invitations" className="gap-1.5">
-              <Ticket className="h-4 w-4" />
-              <span className="hidden sm:inline">{t('invitations')}</span>
+              <Ticket className="hidden h-4 w-4 sm:block" />
+              <span className="inline">{t('invitations')}</span>
             </TabsTrigger>
             <TabsTrigger value="errors" className="gap-1.5">
-              <AlertTriangle className="h-4 w-4" />
-              <span className="hidden sm:inline">Errors</span>
+              <AlertTriangle className="hidden h-4 w-4 sm:block" />
+              <span className="inline">{t('errorLog')}</span>
             </TabsTrigger>
             <TabsTrigger value="config" className="gap-1.5">
-              <Settings className="h-4 w-4" />
-              <span className="hidden sm:inline">{t('config')}</span>
+              <Settings className="hidden h-4 w-4 sm:block" />
+              <span className="inline">{t('config')}</span>
             </TabsTrigger>
           </TabsList>
 
@@ -395,12 +410,13 @@ export default function AdminPage() {
             <ClientErrorsTab />
           </TabsContent>
           <TabsContent value="config" className="mt-4">
-            <ConfigTab
+            {savedConfig === null ? (configLoadFailed ? <div role="alert">{t('configUnavailable')} <button className="underline" onClick={loadConfig}>{t('retryConfig')}</button></div> : <Skeleton className="h-32 w-full" />) : <ConfigTab
               configValues={configValues}
               setConfigValues={setConfigValues}
               savingConfig={savingConfig}
+              canSave={!!savedConfig && Object.entries(configValues).some(([key, value]) => value !== savedConfig[key])}
               onSave={handleSaveConfig}
-            />
+            />}
           </TabsContent>
         </Tabs>
       </div>

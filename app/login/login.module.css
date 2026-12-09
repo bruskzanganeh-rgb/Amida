@@ -1,0 +1,37 @@
+:global(html):has(.page),
+:global(body):has(.page),
+.page {
+  background: #123337;
+  color: #f7f5eb;
+}
+.page {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100dvh;
+  --foreground: #f7f5eb;
+  --card-foreground: #f7f5eb;
+  --muted-foreground: #c1d1cf;
+  --primary: #f7f5eb;
+  --primary-foreground: #123337;
+  --ring: #ecce92;
+}
+.page .card {
+  width: 100%;
+  max-width: 420px;
+  background: transparent;
+  color: var(--foreground);
+  border: 0;
+  box-shadow: none;
+}
+.card label { font-size: 14px; }
+.card p { font-size: 14px; line-height: 1.55; }
+.card button { font-size: 15px; }
+.link { display: inline-flex; align-items: center; min-height: 44px; font-size: 14px; color: var(--foreground); text-decoration: underline; text-underline-offset: 3px; }
+.passwordLabel { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.notice { margin-bottom: 16px; padding: 14px; border: 1px solid #d5c6a5; background: #faf6ec; color: #51452e; border-radius: 8px; }
+.error { padding: 12px; border: 1px solid #e8c1be; background: #fff3f1; color: #8c2922; border-radius: 8px; font-size: 14px; line-height: 1.5; }
+.page .card input { min-height: 44px; font-size: 16px; background: #1d4145; border-color: #77908e; color: #f7f5eb; color-scheme: dark; }
+.page .card input::placeholder { color: #b6c8c6; }
+.page .card button[type="submit"] { min-height: 44px; background: #f7f5eb; color: #123337; }
+.page :is(a, button, input):focus-visible { outline: 2px solid #ecce92; outline-offset: 2px; }

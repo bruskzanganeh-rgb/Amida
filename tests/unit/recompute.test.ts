@@ -10,19 +10,19 @@ import { recomputeBaseAmounts } from '@/lib/currency/recompute'
 
 type Row = Record<string, unknown>
 
-function makeSupabase(data: Record<string, Row[]>) {
+function makeSupabase(data: Record<string, Row[]>, readError = false, writeMode = 'ok') {
   const updates: { table: string; id: unknown; body: Row }[] = []
   const client = {
     from(table: string) {
       return {
         select() {
-          return { eq: () => Promise.resolve({ data: data[table] ?? [] }) }
+          return { eq: () => Promise.resolve({ data: data[table] ?? [], error: readError ? { message: 'read denied' } : null }) }
         },
         update(body: Row) {
           return {
             eq: (_col: string, id: unknown) => {
               updates.push({ table, id, body })
-              return Promise.resolve({ error: null })
+              return { eq: () => ({ select: () => ({ single: () => Promise.resolve({ data: writeMode === 'ok' ? { id } : null, error: writeMode === 'error' ? { message: 'write denied' } : null }) }) }) }
             },
           }
         },
@@ -137,5 +137,18 @@ describe('recomputeBaseAmounts', () => {
     // The date passed to the rate fetcher should be clamped to today (not 2999).
     const dateArg = getRateServer.mock.calls[0][2] as string
     expect(dateArg < '2999-01-01').toBe(true)
+  })
+})
+
+
+describe('recomputation database failures', () => {
+  it('does not report failed reads as empty success', async () => {
+    const { client } = makeSupabase({}, true)
+    await expect(recomputeBaseAmounts(client, 'c', 'SEK')).rejects.toThrow('Could not read gigs')
+  })
+  it.each(['error', 'empty'])('counts %s writes as failures, not updated rows', async (mode) => {
+    const row = { id: 'one', fee: 100, amount: 100, total: 100, currency: 'SEK' }
+    const { client } = makeSupabase({ gigs: [row], expenses: [row], invoices: [row] }, false, mode)
+    expect(await recomputeBaseAmounts(client, 'c', 'SEK')).toEqual({ base: 'SEK', gigs: 0, expenses: 0, invoices: 0, failures: 3 })
   })
 })

@@ -3,8 +3,12 @@ import { createClient as createServerClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { logActivity } from '@/lib/activity'
 import { categoryLabelStatic } from '@/lib/expenses/categories'
+import { expenseExportCsv, receiptExportFilename, exportBaseAmount } from '@/lib/expenses/export-values'
+import { expenseTotals } from '@/lib/currency/expense-totals'
+import { pdfTextLines } from '@/lib/expenses/pdf-text-lines'
 import JSZip from 'jszip'
-import { PDFDocument, rgb, StandardFonts } from 'pdf-lib'
+import { PDFDocument, rgb } from 'pdf-lib'
+import { createExportText } from '@/lib/pdf/export-text'
 
 type Expense = {
   id: string
@@ -12,19 +16,11 @@ type Expense = {
   supplier: string
   amount: number
   currency: string
-  amount_base: number
+  amount_base: number | null
   category: string | null
   notes: string | null
   attachment_url: string | null
   gig: { project_name: string | null; venue: string | null } | null
-}
-
-// Sanitera filnamn
-function sanitizeFilename(name: string): string {
-  return name
-    .replace(/[<>:"/\\|?*]/g, '')
-    .replace(/\s+/g, '_')
-    .substring(0, 50)
 }
 
 // Extrahera filsökväg från public URL
@@ -58,34 +54,6 @@ async function getSignedUrl(
   }
 
   return data.signedUrl
-}
-
-// Skapa filnamn för kvitto
-function createReceiptFilename(expense: Expense, ext: string): string {
-  const date = expense.date.replace(/-/g, '-')
-  const supplier = sanitizeFilename(expense.supplier)
-  const amount = (expense.amount_base || expense.amount).toFixed(2)
-  return `${date}_${supplier}_${amount}kr.${ext}`
-}
-
-// Skapa CSV-innehåll
-function createCsvContent(expenses: Expense[], locale: 'sv' | 'en' = 'sv'): string {
-  const headers =
-    locale === 'en'
-      ? ['Date', 'Supplier', 'Amount', 'Currency', 'Amount SEK', 'Category', 'Notes', 'Event']
-      : ['Datum', 'Leverantör', 'Belopp', 'Valuta', 'Belopp SEK', 'Kategori', 'Anteckningar', 'Uppdrag']
-  const rows = expenses.map((e) => [
-    e.date,
-    `"${e.supplier.replace(/"/g, '""')}"`,
-    e.amount.toString(),
-    e.currency,
-    (e.amount_base || e.amount).toString(),
-    categoryLabelStatic(e.category, locale),
-    `"${(e.notes || '').replace(/"/g, '""')}"`,
-    e.gig?.project_name || e.gig?.venue || '',
-  ])
-
-  return [headers.join(';'), ...rows.map((r) => r.join(';'))].join('\n')
 }
 
 export async function GET(request: NextRequest) {
@@ -137,32 +105,25 @@ export async function GET(request: NextRequest) {
       .single()
     const exportLocale: 'sv' | 'en' = userSettings?.locale === 'en' ? 'en' : 'sv'
 
-    // Load company base currency for totals display
-    const { data: membership } = await serverSupabase
+    // Never guess a company or currency when membership/configuration cannot be read.
+    const { data: membership, error: membershipError } = await serverSupabase
       .from('company_members')
       .select('company_id')
       .eq('user_id', user.id)
+      .is('removed_at', null)
+      .maybeSingle()
+    if (membershipError) return NextResponse.json({ error: 'Could not verify company membership' }, { status: 503 })
+    if (!membership?.company_id)
+      return NextResponse.json({ error: 'Active company membership required' }, { status: 403 })
+    const { data: companyRow, error: companyError } = await serverSupabase
+      .from('companies')
+      .select('base_currency')
+      .eq('id', membership.company_id)
       .single()
-    let baseCurrencySymbol = 'SEK'
-    if (membership?.company_id) {
-      const { data: companyRow } = await serverSupabase
-        .from('companies')
-        .select('base_currency')
-        .eq('id', membership.company_id)
-        .single()
-      const map: Record<string, string> = {
-        SEK: 'SEK',
-        EUR: 'EUR',
-        USD: 'USD',
-        DKK: 'DKK',
-        NOK: 'NOK',
-        GBP: 'GBP',
-        CHF: 'CHF',
-        CZK: 'CZK',
-        PLN: 'PLN',
-      }
-      baseCurrencySymbol = map[companyRow?.base_currency || 'SEK'] || 'SEK'
+    if (companyError || !companyRow?.base_currency || !/^[A-Z]{3}$/.test(companyRow.base_currency)) {
+      return NextResponse.json({ error: 'Could not verify company currency' }, { status: 503 })
     }
+    const baseCurrencySymbol = companyRow.base_currency
 
     // Beräkna start- och slutdatum
     let startDate: string
@@ -177,7 +138,9 @@ export async function GET(request: NextRequest) {
     }
 
     // Hämta utgifter — antingen baserat på ids eller datumintervall
-    let query = supabase
+    // User-scoped reads apply RLS to both receipts and their linked gig details.
+    // The admin client is reserved for signing already-authorized receipt files.
+    let query = serverSupabase
       .from('expenses')
       .select(
         `
@@ -195,14 +158,8 @@ export async function GET(request: NextRequest) {
       )
       .order('date', { ascending: true })
 
-    // Expenses are shared within a company (see migration 036), so scope by
-    // company — not the current user — otherwise a member can't export a
-    // colleague's receipts. Fall back to user_id if there's no company.
-    if (membership?.company_id) {
-      query = query.eq('company_id', membership.company_id)
-    } else {
-      query = query.eq('user_id', user.id)
-    }
+    // Company receipts remain shared; removed members cannot export them.
+    query = query.eq('company_id', membership.company_id)
 
     if (selectedIds && selectedIds.length > 0) {
       query = query.in('id', selectedIds)
@@ -223,8 +180,27 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'No expenses found for the selected month' }, { status: 404 })
     }
 
+    const totals = expenseTotals(typedExpenses, baseCurrencySymbol)
+    const totalLines = totals.map(({ amount, currency }) => `${amount.toFixed(2)} ${currency || 'unknown'}`)
+    const displayAmount = (expense: Expense) => {
+      const converted = exportBaseAmount(expense, baseCurrencySymbol)
+      return `${(converted ?? expense.amount).toFixed(2)} ${converted === null ? expense.currency || 'unknown' : baseCurrencySymbol}`
+    }
+
     // Filtrera ut utgifter med bilagor
     const expensesWithAttachments = typedExpenses.filter((e) => e.attachment_url)
+    const failedAttachments = new Set<string>()
+    const attachmentFailure = () =>
+      NextResponse.json(
+        {
+          error:
+            exportLocale === 'en'
+              ? 'Some receipts could not be included. No export was downloaded. Please try again.'
+              : 'Vissa kvitton kunde inte inkluderas. Ingen export laddades ner. Försök igen.',
+          failedExpenseIds: [...failedAttachments],
+        },
+        { status: 502 },
+      )
 
     // Build file name based on mode
     let fileBaseName: string
@@ -257,7 +233,9 @@ export async function GET(request: NextRequest) {
         month: selectedIds && selectedIds.length > 0 ? monthName : `${monthName} ${year}`,
         totalExpenses: typedExpenses.length,
         totalWithReceipts: expensesWithAttachments.length,
-        totalAmount: typedExpenses.reduce((sum, e) => sum + (e.amount_base || e.amount), 0),
+        totalAmount: totals.length === 1 && totals[0].currency === baseCurrencySymbol ? totals[0].amount : null,
+        baseCurrency: baseCurrencySymbol,
+        totals,
         expenses: typedExpenses.map((e) => ({
           id: e.id,
           date: e.date,
@@ -267,7 +245,7 @@ export async function GET(request: NextRequest) {
           amount_base: e.amount_base,
           category: e.category,
           attachment_url: e.attachment_url,
-          filename: e.attachment_url ? createReceiptFilename(e, e.attachment_url.split('.').pop() || 'jpg') : null,
+          filename: e.attachment_url ? receiptExportFilename(e, e.attachment_url.split('.').pop() || 'jpg') : null,
         })),
       })
     }
@@ -281,47 +259,54 @@ export async function GET(request: NextRequest) {
       const summaryBaseName = `0000_${fileBaseName}`
 
       // Lägg till CSV-summering
-      const csvContent = createCsvContent(typedExpenses, exportLocale)
+      const csvContent = expenseExportCsv(typedExpenses, baseCurrencySymbol, exportLocale)
       zip.file(`${summaryBaseName}.csv`, csvContent)
 
       // Skapa PDF-summering
       const summaryPdf = await PDFDocument.create()
-      const font = await summaryPdf.embedFont(StandardFonts.Helvetica)
-      const boldFont = await summaryPdf.embedFont(StandardFonts.HelveticaBold)
+      const { font, boldFont, draw, width } = await createExportText(summaryPdf, typedExpenses.map(e => e.supplier).join('\n'))
 
       let summaryPage = summaryPdf.addPage([595, 842])
       const pageHeight = 842
 
-      summaryPage.drawText(`Kvitton - ${selectedIds && selectedIds.length > 0 ? monthName : `${monthName} ${year}`}`, {
-        x: 50,
-        y: pageHeight - 60,
-        size: 20,
-        font: boldFont,
-        color: rgb(0, 0, 0),
-      })
+      draw(summaryPage, 
+        `${exportLocale === 'en' ? 'Receipts' : 'Kvitton'} - ${selectedIds && selectedIds.length > 0 ? monthName : `${monthName} ${year}`}`,
+        {
+          x: 50,
+          y: pageHeight - 60,
+          size: 20,
+          font: boldFont,
+          color: rgb(0, 0, 0),
+        },
+      )
 
-      summaryPage.drawText(`Genererad: ${new Date().toLocaleDateString(locale)}`, {
-        x: 50,
-        y: pageHeight - 90,
-        size: 10,
-        font,
-        color: rgb(0.3, 0.3, 0.3),
-      })
+      draw(summaryPage, 
+        `${exportLocale === 'en' ? 'Generated' : 'Genererad'}: ${new Date().toLocaleDateString(locale)}`,
+        {
+          x: 50,
+          y: pageHeight - 90,
+          size: 10,
+          font,
+          color: rgb(0.3, 0.3, 0.3),
+        },
+      )
 
-      const totalAmount = typedExpenses.reduce((sum, e) => sum + (e.amount_base || e.amount), 0)
-      summaryPage.drawText(`Antal utgifter: ${typedExpenses.length}`, {
+      draw(summaryPage, `${exportLocale === 'en' ? 'Expenses' : 'Antal utgifter'}: ${typedExpenses.length}`, {
         x: 50,
         y: pageHeight - 130,
         size: 12,
         font,
       })
-      summaryPage.drawText(`Antal med kvitto: ${expensesWithAttachments.length}`, {
-        x: 50,
-        y: pageHeight - 150,
-        size: 12,
-        font,
-      })
-      summaryPage.drawText(`Total summa: ${totalAmount.toLocaleString('sv-SE')} ${baseCurrencySymbol}`, {
+      draw(summaryPage, 
+        `${exportLocale === 'en' ? 'With receipt' : 'Antal med kvitto'}: ${expensesWithAttachments.length}`,
+        {
+          x: 50,
+          y: pageHeight - 150,
+          size: 12,
+          font,
+        },
+      )
+      draw(summaryPage, `Total: ${totalLines.join('\n')}`, {
         x: 50,
         y: pageHeight - 170,
         size: 12,
@@ -329,31 +314,49 @@ export async function GET(request: NextRequest) {
       })
 
       // Tabell med utgifter
-      let y = pageHeight - 220
-      summaryPage.drawText('Datum', { x: 50, y, size: 9, font: boldFont })
-      summaryPage.drawText('Leverantör', { x: 120, y, size: 9, font: boldFont })
-      summaryPage.drawText('Kategori', { x: 300, y, size: 9, font: boldFont })
-      summaryPage.drawText('Belopp', { x: 420, y, size: 9, font: boldFont })
-      summaryPage.drawText('Kvitto', { x: 500, y, size: 9, font: boldFont })
+      let y = pageHeight - 220 - Math.max(0, totalLines.length - 1) * 24
+      draw(summaryPage, exportLocale === 'en' ? 'Date' : 'Datum', { x: 50, y, size: 9, font: boldFont })
+      draw(summaryPage, exportLocale === 'en' ? 'Supplier' : 'Leverantör', { x: 120, y, size: 9, font: boldFont })
+      draw(summaryPage, exportLocale === 'en' ? 'Category' : 'Kategori', { x: 300, y, size: 9, font: boldFont })
+      draw(summaryPage, exportLocale === 'en' ? 'Amount' : 'Belopp', { x: 420, y, size: 9, font: boldFont })
+      draw(summaryPage, exportLocale === 'en' ? 'Receipt' : 'Kvitto', { x: 500, y, size: 9, font: boldFont })
       y -= 15
 
       for (const expense of typedExpenses) {
-        if (y < 50) {
-          summaryPage = summaryPdf.addPage([595, 842])
-          y = pageHeight - 50
+        const supplierLines = pdfTextLines(expense.supplier, 170, (text) => width(text, 9))
+        const categoryLines = pdfTextLines(categoryLabelStatic(expense.category, exportLocale), 110, (text) =>
+          width(text, 9),
+        )
+        const amountLines = pdfTextLines(displayAmount(expense), 74, (text) => width(text, 9))
+        const lineCount = Math.max(supplierLines.length, categoryLines.length, amountLines.length)
+        for (let line = 0; line < lineCount; line++) {
+          if (y < 50) {
+            summaryPage = summaryPdf.addPage([595, 842])
+            y = 792
+            for (const [en, sv, x] of [
+              ['Date', 'Datum', 50],
+              ['Supplier', 'Leverantör', 120],
+              ['Category', 'Kategori', 300],
+              ['Amount', 'Belopp', 420],
+              ['Receipt', 'Kvitto', 500],
+            ] as const) {
+              draw(summaryPage, exportLocale === 'en' ? en : sv, { x, y, size: 9, font: boldFont })
+            }
+            y -= 15
+          }
+          if (line === 0) {
+            draw(summaryPage, expense.date, { x: 50, y, size: 9, font })
+            draw(summaryPage, 
+              expense.attachment_url ? (exportLocale === 'en' ? 'Yes' : 'Ja') : exportLocale === 'en' ? 'No' : 'Nej',
+              { x: 500, y, size: 9, font },
+            )
+          }
+          if (supplierLines[line]) draw(summaryPage, supplierLines[line], { x: 120, y, size: 9, font })
+          if (categoryLines[line]) draw(summaryPage, categoryLines[line], { x: 300, y, size: 9, font })
+          if (amountLines[line]) draw(summaryPage, amountLines[line], { x: 420, y, size: 9, font })
+          y -= 12
         }
-
-        summaryPage.drawText(expense.date, { x: 50, y, size: 9, font })
-        summaryPage.drawText(expense.supplier.substring(0, 25), { x: 120, y, size: 9, font })
-        summaryPage.drawText(categoryLabelStatic(expense.category, 'sv').substring(0, 15), { x: 300, y, size: 9, font })
-        summaryPage.drawText(`${(expense.amount_base || expense.amount).toFixed(2)} ${baseCurrencySymbol}`, {
-          x: 420,
-          y,
-          size: 9,
-          font,
-        })
-        summaryPage.drawText(expense.attachment_url ? 'Ja' : 'Nej', { x: 500, y, size: 9, font })
-        y -= 12
+        y -= 4
       }
 
       const summaryPdfBytes = await summaryPdf.save()
@@ -368,6 +371,7 @@ export async function GET(request: NextRequest) {
           const signedUrl = await getSignedUrl(expense.attachment_url, supabase)
           if (!signedUrl) {
             console.error(`Failed to get signed URL for: ${expense.attachment_url}`)
+            failedAttachments.add(expense.id)
             continue
           }
 
@@ -375,15 +379,19 @@ export async function GET(request: NextRequest) {
           if (response.ok) {
             const blob = await response.arrayBuffer()
             const ext = expense.attachment_url.split('.').pop() || 'jpg'
-            const filename = createReceiptFilename(expense, ext)
+            const filename = receiptExportFilename(expense, ext)
             zip.file(filename, blob)
           } else {
             console.error(`Failed to fetch receipt (${response.status}): ${expense.attachment_url}`)
+            failedAttachments.add(expense.id)
           }
         } catch (fetchError) {
           console.error(`Failed to fetch receipt: ${expense.attachment_url}`, fetchError)
+          failedAttachments.add(expense.id)
         }
       }
+
+      if (failedAttachments.size) return attachmentFailure()
 
       // Generera ZIP
       const zipBuffer = await zip.generateAsync({ type: 'arraybuffer' })
@@ -407,43 +415,50 @@ export async function GET(request: NextRequest) {
     // Format: pdf - skapa PDF med summering + kvitton (bilder och PDF:er)
     if (format === 'pdf') {
       const pdfDoc = await PDFDocument.create()
-      const font = await pdfDoc.embedFont(StandardFonts.Helvetica)
-      const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
+      const { font, boldFont, draw, width } = await createExportText(pdfDoc, typedExpenses.map(e => e.supplier).join('\n'))
 
       // Sida 1: Summering
       const summaryPage = pdfDoc.addPage([595, 842]) // A4
       const { height } = summaryPage.getSize()
 
-      summaryPage.drawText(`Kvitton - ${selectedIds && selectedIds.length > 0 ? monthName : `${monthName} ${year}`}`, {
-        x: 50,
-        y: height - 60,
-        size: 20,
-        font: boldFont,
-        color: rgb(0, 0, 0),
-      })
+      draw(summaryPage, 
+        `${exportLocale === 'en' ? 'Receipts' : 'Kvitton'} - ${selectedIds && selectedIds.length > 0 ? monthName : `${monthName} ${year}`}`,
+        {
+          x: 50,
+          y: height - 60,
+          size: 20,
+          font: boldFont,
+          color: rgb(0, 0, 0),
+        },
+      )
 
-      summaryPage.drawText(`Genererad: ${new Date().toLocaleDateString(locale)}`, {
-        x: 50,
-        y: height - 90,
-        size: 10,
-        font,
-        color: rgb(0.3, 0.3, 0.3),
-      })
+      draw(summaryPage, 
+        `${exportLocale === 'en' ? 'Generated' : 'Genererad'}: ${new Date().toLocaleDateString(locale)}`,
+        {
+          x: 50,
+          y: height - 90,
+          size: 10,
+          font,
+          color: rgb(0.3, 0.3, 0.3),
+        },
+      )
 
-      const totalAmount = typedExpenses.reduce((sum, e) => sum + (e.amount_base || e.amount), 0)
-      summaryPage.drawText(`Antal utgifter: ${typedExpenses.length}`, {
+      draw(summaryPage, `${exportLocale === 'en' ? 'Expenses' : 'Antal utgifter'}: ${typedExpenses.length}`, {
         x: 50,
         y: height - 130,
         size: 12,
         font,
       })
-      summaryPage.drawText(`Antal med kvitto: ${expensesWithAttachments.length}`, {
-        x: 50,
-        y: height - 150,
-        size: 12,
-        font,
-      })
-      summaryPage.drawText(`Total summa: ${totalAmount.toLocaleString('sv-SE')} ${baseCurrencySymbol}`, {
+      draw(summaryPage, 
+        `${exportLocale === 'en' ? 'With receipt' : 'Antal med kvitto'}: ${expensesWithAttachments.length}`,
+        {
+          x: 50,
+          y: height - 150,
+          size: 12,
+          font,
+        },
+      )
+      draw(summaryPage, `Total: ${totalLines.join('\n')}`, {
         x: 50,
         y: height - 170,
         size: 12,
@@ -451,35 +466,67 @@ export async function GET(request: NextRequest) {
       })
 
       // Tabell med utgifter
-      let y = height - 220
-      summaryPage.drawText('Datum', { x: 50, y, size: 9, font: boldFont })
-      summaryPage.drawText('Leverantör', { x: 120, y, size: 9, font: boldFont })
-      summaryPage.drawText('Kategori', { x: 300, y, size: 9, font: boldFont })
-      summaryPage.drawText('Belopp', { x: 420, y, size: 9, font: boldFont })
-      summaryPage.drawText('Kvitto', { x: 500, y, size: 9, font: boldFont })
+      let y = height - 220 - Math.max(0, totalLines.length - 1) * 24
+      draw(summaryPage, exportLocale === 'en' ? 'Date' : 'Datum', { x: 50, y, size: 9, font: boldFont })
+      draw(summaryPage, exportLocale === 'en' ? 'Supplier' : 'Leverantör', { x: 120, y, size: 9, font: boldFont })
+      draw(summaryPage, exportLocale === 'en' ? 'Category' : 'Kategori', { x: 300, y, size: 9, font: boldFont })
+      draw(summaryPage, exportLocale === 'en' ? 'Amount' : 'Belopp', { x: 420, y, size: 9, font: boldFont })
+      draw(summaryPage, exportLocale === 'en' ? 'Receipt' : 'Kvitto', { x: 500, y, size: 9, font: boldFont })
       y -= 15
 
       let currentPage = summaryPage
       for (const expense of typedExpenses) {
-        if (y < 50) {
-          currentPage = pdfDoc.addPage([595, 842])
-          y = 842 - 50
+        const supplierLines = pdfTextLines(expense.supplier, 170, (text) => width(text, 9))
+        const categoryLines = pdfTextLines(categoryLabelStatic(expense.category, exportLocale), 110, (text) =>
+          width(text, 9),
+        )
+        const amountLines = pdfTextLines(displayAmount(expense), 74, (text) => width(text, 9))
+        const lineCount = Math.max(supplierLines.length, categoryLines.length, amountLines.length)
+        for (let line = 0; line < lineCount; line++) {
+          if (y < 50) {
+            currentPage = pdfDoc.addPage([595, 842])
+            y = 792
+            for (const [en, sv, x] of [
+              ['Date', 'Datum', 50],
+              ['Supplier', 'Leverantör', 120],
+              ['Category', 'Kategori', 300],
+              ['Amount', 'Belopp', 420],
+              ['Receipt', 'Kvitto', 500],
+            ] as const) {
+              draw(currentPage, exportLocale === 'en' ? en : sv, { x, y, size: 9, font: boldFont })
+            }
+            y -= 15
+          }
+          if (line === 0) {
+            draw(currentPage, expense.date, { x: 50, y, size: 9, font })
+            draw(currentPage, 
+              expense.attachment_url ? (exportLocale === 'en' ? 'Yes' : 'Ja') : exportLocale === 'en' ? 'No' : 'Nej',
+              { x: 500, y, size: 9, font },
+            )
+          }
+          if (supplierLines[line]) draw(currentPage, supplierLines[line], { x: 120, y, size: 9, font })
+          if (categoryLines[line]) draw(currentPage, categoryLines[line], { x: 300, y, size: 9, font })
+          if (amountLines[line]) draw(currentPage, amountLines[line], { x: 420, y, size: 9, font })
+          y -= 12
         }
-
-        currentPage.drawText(expense.date, { x: 50, y, size: 9, font })
-        currentPage.drawText(expense.supplier.substring(0, 25), { x: 120, y, size: 9, font })
-        currentPage.drawText(categoryLabelStatic(expense.category, 'sv').substring(0, 15), { x: 300, y, size: 9, font })
-        currentPage.drawText(`${(expense.amount_base || expense.amount).toFixed(2)} ${baseCurrencySymbol}`, {
-          x: 420,
-          y,
-          size: 9,
-          font,
-        })
-        currentPage.drawText(expense.attachment_url ? 'Ja' : 'Nej', { x: 500, y, size: 9, font })
-        y -= 12
+        y -= 4
       }
 
       // Lägg till kvitton (bilder och PDF:er) — hoppa över om skipAttachments
+      const addIdentificationPages = (text: string) => {
+        const lines = pdfTextLines(text, 495, line => width(line, 9))
+        const linesPerPage = 50 // 750 down to 64; keep a clear bottom margin.
+        for (let first = 0; first < lines.length; first += linesPerPage) {
+          const divider = pdfDoc.addPage([595, 842])
+          draw(divider, exportLocale === 'en' ? 'Receipt attachment' : 'Kvittobilaga', {
+            x: 50, y: 780, size: 18, font: boldFont,
+          })
+          lines.slice(first, first + linesPerPage).forEach((line, index) => {
+            draw(divider, line, { x: 50, y: 750 - index * 14, size: 9, font })
+          })
+        }
+      }
+
       const skipAttachments = searchParams.get('skipAttachments') === 'true'
       for (const expense of skipAttachments ? [] : expensesWithAttachments) {
         if (!expense.attachment_url) continue
@@ -488,12 +535,14 @@ export async function GET(request: NextRequest) {
           const signedUrl = await getSignedUrl(expense.attachment_url, supabase)
           if (!signedUrl) {
             console.error(`Failed to get signed URL for PDF: ${expense.attachment_url}`)
+            failedAttachments.add(expense.id)
             continue
           }
 
           const response = await fetch(signedUrl)
           if (!response.ok) {
             console.error(`Failed to fetch receipt (${response.status}): ${expense.attachment_url}`)
+            failedAttachments.add(expense.id)
             continue
           }
 
@@ -501,8 +550,8 @@ export async function GET(request: NextRequest) {
           const ext = expense.attachment_url.split('.').pop()?.toLowerCase() || 'jpg'
 
           // Header text för kvittot
-          const categoryText = categoryLabelStatic(expense.category, 'sv')
-          const headerText = `${expense.date} - ${expense.supplier} - ${(expense.amount_base || expense.amount).toFixed(2)} ${expense.currency}${categoryText ? ` - ${categoryText}` : ''}`
+          const categoryText = categoryLabelStatic(expense.category, exportLocale)
+          const headerText = `${expense.date} - ${expense.supplier} - ${expense.amount.toFixed(2)} ${expense.currency}${categoryText ? ` - ${categoryText}` : ''}`
 
           if (ext === 'pdf') {
             // Merga PDF-kvitto
@@ -510,36 +559,17 @@ export async function GET(request: NextRequest) {
               const receiptPdf = await PDFDocument.load(blob)
               const copiedPages = await pdfDoc.copyPages(receiptPdf, receiptPdf.getPageIndices())
 
-              for (let i = 0; i < copiedPages.length; i++) {
-                const copiedPage = copiedPages[i]
-                pdfDoc.addPage(copiedPage)
-
-                // Lägg till header på första sidan av varje kvitto
-                if (i === 0) {
-                  const { height: pageHeight, width: pageWidth } = copiedPage.getSize()
-                  // Rita en vit bakgrund för headern
-                  copiedPage.drawRectangle({
-                    x: 0,
-                    y: pageHeight - 25,
-                    width: pageWidth,
-                    height: 25,
-                    color: rgb(1, 1, 1),
-                  })
-                  copiedPage.drawText(headerText.substring(0, 80), {
-                    x: 10,
-                    y: pageHeight - 15,
-                    size: 8,
-                    font,
-                    color: rgb(0.3, 0.3, 0.3),
-                  })
-                }
-              }
+              // Keep receipt pages untouched. Identification belongs on a separate
+              // divider, never painted over the original receipt's top edge.
+              addIdentificationPages(headerText)
+              for (const copiedPage of copiedPages) pdfDoc.addPage(copiedPage)
             } catch (pdfError) {
               console.error(`Failed to merge PDF receipt: ${expense.attachment_url}`, pdfError)
+              failedAttachments.add(expense.id)
               // Skapa en sida med felmeddelande
               const errorPage = pdfDoc.addPage([595, 842])
-              errorPage.drawText(headerText, { x: 50, y: 800, size: 10, font })
-              errorPage.drawText('Kunde inte ladda PDF-kvitto', {
+              draw(errorPage, headerText, { x: 50, y: 800, size: 10, font })
+              draw(errorPage, 'Kunde inte ladda PDF-kvitto', {
                 x: 50,
                 y: 750,
                 size: 12,
@@ -557,25 +587,31 @@ export async function GET(request: NextRequest) {
                 image = await pdfDoc.embedJpg(blob)
               }
 
+              const headerLines = pdfTextLines(headerText, 495, line => width(line, 10))
+              // Very long identification gets its own pages, preserving usable
+              // receipt size instead of shrinking the image to make room.
+              const separateHeader = headerLines.length > 8
+              if (separateHeader) addIdentificationPages(headerText)
               const imagePage = pdfDoc.addPage([595, 842])
               const { width: imgWidth, height: imgHeight } = image.scale(1)
 
               // Beräkna skalning för att passa på sidan
-              const maxWidth = 515 // 595 - 80 margin
-              const maxHeight = 720 // 842 - 122 margin (top header + bottom)
+              const maxWidth = 495
+              const imageTop = separateHeader ? 792 : 800 - headerLines.length * 14
+              const maxHeight = imageTop - 50
               const scale = Math.min(maxWidth / imgWidth, maxHeight / imgHeight, 1)
 
               const scaledWidth = imgWidth * scale
               const scaledHeight = imgHeight * scale
 
-              // Header
-              imagePage.drawText(headerText.substring(0, 80), {
-                x: 50,
-                y: 820,
-                size: 10,
-                font,
-                color: rgb(0.3, 0.3, 0.3),
-              })
+              if (!separateHeader) {
+                headerLines.forEach((line, index) => {
+                  draw(imagePage, line, {
+                    x: 50, y: 810 - index * 14, size: 10, font,
+                    color: rgb(0.3, 0.3, 0.3),
+                  })
+                })
+              }
 
               // Bild centrerad horisontellt
               imagePage.drawImage(image, {
@@ -586,16 +622,19 @@ export async function GET(request: NextRequest) {
               })
             } catch (imgError) {
               console.error(`Failed to embed image: ${expense.attachment_url}`, imgError)
+              failedAttachments.add(expense.id)
               const errorPage = pdfDoc.addPage([595, 842])
-              errorPage.drawText(headerText, { x: 50, y: 800, size: 10, font })
-              errorPage.drawText('Kunde inte ladda bild', { x: 50, y: 750, size: 12, font, color: rgb(0.8, 0, 0) })
+              draw(errorPage, headerText, { x: 50, y: 800, size: 10, font })
+              draw(errorPage, 'Kunde inte ladda bild', { x: 50, y: 750, size: 12, font, color: rgb(0.8, 0, 0) })
             }
           }
         } catch (fetchError) {
           console.error(`Failed to fetch receipt for PDF: ${expense.attachment_url}`, fetchError)
+          failedAttachments.add(expense.id)
         }
       }
 
+      if (failedAttachments.size) return attachmentFailure()
       const pdfBytes = await pdfDoc.save()
 
       await logActivity({

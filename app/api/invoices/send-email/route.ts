@@ -1,17 +1,21 @@
+import { invoiceMessageHtml } from '@/lib/invoices/email-message'
+import { deliverMailRequest, findMailRequest, mailInputHash } from '@/lib/invoices/deliver-request'
+import { authorizeEmailAttachments } from '@/lib/invoices/authorize-email-attachments'
+import { loadEmailAttachments } from '@/lib/invoices/email-attachments'
+import { getEffectiveSubscription } from '@/lib/effective-subscription'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
-import { Resend } from 'resend'
-import { logActivity } from '@/lib/activity'
 import { generateInvoicePdf } from '@/lib/pdf/generator'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { rateLimit, rateLimitResponse } from '@/lib/rate-limit'
-import { checkUsageLimit, incrementUsage } from '@/lib/usage'
+import { checkUsageLimit } from '@/lib/usage'
 
 export async function POST(request: NextRequest) {
   const ip = request.headers.get('x-forwarded-for') || 'unknown'
   const { success } = rateLimit(`send-email:${ip}`, 10, 60_000)
   if (!success) return rateLimitResponse()
 
+  let deliveryAttempted = false
   try {
     // Authenticate user
     const supabase = await createClient()
@@ -25,20 +29,18 @@ export async function POST(request: NextRequest) {
     const body = await request.json()
     const { invoiceId, to, subject, message, attachmentUrls } = body
 
-    if (!invoiceId || !to || !subject) {
+    if (!invoiceId || (body.resume !== true && (!to || !subject))) {
       return NextResponse.json({ error: 'invoiceId, to and subject required' }, { status: 400 })
     }
 
-    // Check email usage limit
-    const { allowed, current, limit } = await checkUsageLimit(user.id, 'email_send')
-    if (!allowed) {
-      return NextResponse.json(
-        { error: `Email limit reached (${current}/${limit} this month). Upgrade to send more.` },
-        { status: 403 },
-      )
-    }
-
     const serviceSupabase = createAdminClient()
+    // A server-generated id cannot survive a lost response from an old client.
+    const requestId = body.requestId
+    if (requestId === undefined || requestId === null || requestId === '') return NextResponse.json({
+      error:'This page is out of date. Copy your message and reload Amida before sending. No email was sent.',
+      code:'CLIENT_UPDATE_REQUIRED',notStarted:true,
+    },{status:400})
+    if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) return NextResponse.json({error:'Invalid request identity. No email was sent.',notStarted:true,code:'INVALID_REQUEST_ID'},{status:400})
 
     // Fetch invoice (RLS handles company scoping)
     const { data: invoice, error: fetchError } = await supabase
@@ -51,15 +53,23 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invoice not found' }, { status: 404 })
     }
 
+    const previous = await findMailRequest(serviceSupabase, requestId, user.id, invoiceId, 'invoice')
+    const inputHash = body.resume === true && previous ? previous.inputHash : mailInputHash(to, subject, message || '', attachmentUrls || [])
+    if (previous) {
+      if (previous.inputHash !== inputHash && body.resume !== true) return NextResponse.json({error:'An earlier email is pending. Resume it before changing the message.',deliveryUnknown:true,requestId},{status:409})
+      deliveryAttempted = true
+      const recovered = await deliverMailRequest({db:serviceSupabase,id:requestId,userId:user.id,invoiceId,kind:'invoice',inputHash:previous.inputHash,payload:null})
+      return NextResponse.json(recovered.body,{status:recovered.status})
+    }
+    if (body.resume === true) return NextResponse.json({error:'No previous send was found. Review the email before sending.',notStarted:true},{status:404})
+    const { allowed, current, limit } = await checkUsageLimit(user.id, 'email_send')
+    if (!allowed) return NextResponse.json({error:`Email limit reached (${current}/${limit} this month). Upgrade to send more.`},{status:403})
+
     // Get subscription for branding check
-    const { data: subscription } = await supabase
-      .from('subscriptions')
-      .select('plan, status')
-      .eq('user_id', user.id)
-      .single()
+    const { plan: effectivePlan } = await getEffectiveSubscription(user.id)
 
     const isPaidPlan =
-      (subscription?.plan === 'pro' || subscription?.plan === 'team') && subscription?.status === 'active'
+      effectivePlan === 'pro' || effectivePlan === 'team'
 
     // Fetch company info from companies table
     const { data: membership } = await supabase
@@ -85,11 +95,14 @@ export async function POST(request: NextRequest) {
     }
 
     // Generate PDF directly (avoid server-to-server fetch which lacks auth cookies)
-    const { data: lines } = await supabase
+    const { data: lines, error: linesError } = await supabase
       .from('invoice_lines')
       .select('description, amount, vat_rate')
       .eq('invoice_id', invoiceId)
       .order('sort_order')
+    if (linesError || !Array.isArray(lines)) {
+      return NextResponse.json({ error: 'Invoice lines could not be loaded. Nothing was sent.' }, { status: 503 })
+    }
 
     const clientData = invoice.client as unknown as {
       name: string
@@ -140,42 +153,10 @@ export async function POST(request: NextRequest) {
       },
     ]
 
-    if (attachmentUrls && attachmentUrls.length > 0) {
-      const supabaseHost = process.env.NEXT_PUBLIC_SUPABASE_URL
-        ? new URL(process.env.NEXT_PUBLIC_SUPABASE_URL).host
-        : null
-      const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024 // 10 MB
+    await authorizeEmailAttachments(supabase, invoice, attachmentUrls)
+    fileAttachments.push(...await loadEmailAttachments(attachmentUrls, process.env.NEXT_PUBLIC_SUPABASE_URL, supabase))
 
-      for (let i = 0; i < attachmentUrls.length; i++) {
-        try {
-          const url = new URL(attachmentUrls[i])
-          if (!supabaseHost || url.host !== supabaseHost) {
-            console.warn(`Skipping attachment ${i + 1}: URL host ${url.host} not in allowlist`)
-            continue
-          }
-
-          const attachmentResponse = await fetch(attachmentUrls[i])
-          if (attachmentResponse.ok) {
-            const attachmentBuffer = Buffer.from(await attachmentResponse.arrayBuffer())
-            if (attachmentBuffer.byteLength > MAX_ATTACHMENT_BYTES) {
-              console.warn(`Skipping attachment ${i + 1}: exceeds ${MAX_ATTACHMENT_BYTES} bytes`)
-              continue
-            }
-            const contentType = attachmentResponse.headers.get('content-type') || 'application/octet-stream'
-            const extension = contentType.includes('pdf') ? 'pdf' : contentType.includes('png') ? 'png' : 'jpg'
-            fileAttachments.push({
-              filename: `Kvitto-${i + 1}.${extension}`,
-              content: attachmentBuffer,
-              contentType,
-            })
-          }
-        } catch (e) {
-          console.warn(`Could not fetch attachment ${i + 1}:`, e)
-        }
-      }
-    }
-
-    const htmlBody = message ? `<p>${message.replace(/\n/g, '<br>')}</p>` : undefined
+    const htmlBody = invoiceMessageHtml(message)
 
     // Send via Resend (platform email)
     const { data: configRows } = await serviceSupabase
@@ -185,74 +166,28 @@ export async function POST(request: NextRequest) {
 
     const config = Object.fromEntries((configRows || []).map((r) => [r.key, r.value]))
 
-    if (!config.resend_api_key) {
+    if (!config.resend_api_key && process.env.AMIDA_LOCAL_RELEASE_TEST !== '1') {
       return NextResponse.json({ error: 'Platform email is not configured. Contact admin.' }, { status: 400 })
     }
 
-    const resend = new Resend(config.resend_api_key)
     const fromEmail = config.resend_from_email || 'noreply@babalisk.com'
     const fromName = company.company_name || 'Amida'
     const fromAddress = `${fromName} <${fromEmail}>`
 
-    await resend.emails.send({
-      from: fromAddress,
-      replyTo: user.email || undefined,
-      to: [to],
-      bcc: company.invoice_bcc_email?.trim() || undefined,
-      subject,
-      text: message || '',
-      html: htmlBody,
-      attachments: fileAttachments.map((a) => ({
-        filename: a.filename,
-        content: a.content,
-        contentType: a.contentType,
-      })),
+    deliveryAttempted = true
+    const outcome = await deliverMailRequest({
+      db:serviceSupabase,id:requestId,userId:user.id,invoiceId,kind:'invoice',inputHash,
+      payload:{
+        from:fromAddress,replyTo:user.email || undefined,to:[to],bcc:company.invoice_bcc_email?.trim() || undefined,
+        subject,text:message || '',html:htmlBody,
+        attachments:fileAttachments.map(a=>({filename:a.filename,content:a.content.toString('base64'),contentType:a.contentType})),
+      },
     })
+    return NextResponse.json(outcome.body,{status:outcome.status})
 
-    // Store sent PDF to Supabase storage
-    try {
-      const storagePath = `invoices/${invoiceId}/sent.pdf`
-      const { error: uploadError } = await serviceSupabase.storage.from('expenses').upload(storagePath, pdfBuffer, {
-        contentType: 'application/pdf',
-        upsert: true,
-      })
-
-      if (!uploadError) {
-        await serviceSupabase.from('invoices').update({ pdf_url: storagePath }).eq('id', invoiceId)
-      } else {
-        console.error('PDF storage upload error:', uploadError)
-      }
-    } catch (storageErr) {
-      console.error('PDF storage exception:', storageErr)
-    }
-
-    // Update invoice status and sent_date - use admin client (RLS client can lose auth context after long async chain)
-    if (invoice.status === 'draft') {
-      await serviceSupabase
-        .from('invoices')
-        .update({ status: 'sent', sent_date: new Date().toISOString() })
-        .eq('id', invoiceId)
-    } else if (!invoice.sent_date) {
-      await serviceSupabase.from('invoices').update({ sent_date: new Date().toISOString() }).eq('id', invoiceId)
-    }
-
-    // Track email usage
-    await incrementUsage(user.id, 'email_send')
-
-    // Log activity
-    if (user.id) {
-      await logActivity({
-        userId: user.id,
-        eventType: 'invoice_sent',
-        entityType: 'invoice',
-        entityId: invoiceId,
-        metadata: { to, invoice_number: invoice.invoice_number },
-      })
-    }
-
-    return NextResponse.json({ success: true, message: 'Invoice sent!' })
   } catch (error) {
     console.error('Send email error:', error)
+    if (deliveryAttempted) return NextResponse.json({ deliveryUnknown: true }, { status: 502 })
     const errorMessage = error instanceof Error ? error.message : 'Could not send email'
     return NextResponse.json({ error: errorMessage }, { status: 500 })
   }

@@ -1,3 +1,4 @@
+import { documentFilename } from '@/lib/import/document-filename'
 import { NextRequest, NextResponse } from 'next/server'
 import { classifyDocument, type ClassifiedDocument } from '@/lib/import/document-classifier'
 import { matchClient } from '@/lib/import/client-matcher'
@@ -12,10 +13,14 @@ export async function POST(request: NextRequest) {
   try {
     // Validate input first — cheap, fail fast before any I/O
     const formData = await request.formData()
-    const file = formData.get('file') as File | null
+    const file = formData.get('file')
 
-    if (!file) {
+    if (!file || typeof file === 'string') {
       return NextResponse.json({ error: 'No file attached' }, { status: 400 })
+    }
+
+    if (file.size === 0) {
+      return NextResponse.json({ error: 'File is empty' }, { status: 400 })
     }
 
     // Validera filstorlek (max 10MB)
@@ -34,14 +39,19 @@ export async function POST(request: NextRequest) {
     const {
       data: { user },
     } = await supabase.auth.getUser()
+    if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     let companyName = 'Mitt företag'
     if (user) {
-      const { data: member } = await supabase
+      const { data: member, error: membershipError } = await supabase
         .from('company_members')
         .select('company:companies(company_name)')
         .eq('user_id', user.id)
+        .is('removed_at', null)
         .limit(1)
-        .single()
+        .maybeSingle()
+      if (membershipError) {
+        return NextResponse.json({ error: 'Could not load company context. Please retry.' }, { status: 503 })
+      }
       const company = member?.company as unknown as { company_name: string } | null
       if (company?.company_name) companyName = company.company_name
     }
@@ -67,6 +77,7 @@ export async function POST(request: NextRequest) {
       success: true,
       filename: file.name,
       ...result,
+      suggestedFilename: documentFilename(result.suggestedFilename, file.name),
       clientMatch,
     })
   } catch (error) {

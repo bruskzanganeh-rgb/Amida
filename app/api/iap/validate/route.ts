@@ -1,3 +1,6 @@
+import { appleEntitlement } from '@/lib/apple-entitlement'
+import type { Json } from '@/lib/types/supabase'
+import { verifiedAppleTransaction, verifiedAppleSubscription } from '@/lib/apple-iap-verification'
 import { NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { createClient } from '@/lib/supabase/server'
@@ -31,20 +34,39 @@ export async function POST(request: Request) {
 
     const { transactionId, productId } = await request.json()
 
-    if (!transactionId || !productId) {
+    if (typeof transactionId !== 'string' || !/^\d{1,40}$/.test(transactionId) || typeof productId !== 'string') {
       return NextResponse.json({ error: 'Missing transactionId or productId' }, { status: 400 })
     }
 
-    const plan = PRODUCT_TO_PLAN[productId]
+    let plan = PRODUCT_TO_PLAN[productId]
     if (!plan) {
       return NextResponse.json({ error: 'Unknown product ID' }, { status: 400 })
     }
 
     // Validate the transaction with Apple's App Store Server API v2
-    const txnInfo = await verifyWithApple(transactionId)
-    if (!txnInfo) {
+    let txnInfo = await verifiedAppleTransaction(transactionId)
+    if (txnInfo.transactionId !== transactionId || txnInfo.productId !== productId ||
+      (txnInfo.appAccountToken != null && txnInfo.appAccountToken.toLowerCase() !== user.id.toLowerCase()) ||
+      !txnInfo.originalTransactionId || !txnInfo.signedDate || !txnInfo.purchaseDate || txnInfo.revocationDate != null ||
+      !txnInfo.expiresDate || !Number.isFinite(txnInfo.expiresDate)) {
       return NextResponse.json({ error: 'Invalid transaction' }, { status: 400 })
     }
+
+    const current = await verifiedAppleSubscription(txnInfo.originalTransactionId)
+    const latest = current.transaction
+    if ((latest.appAccountToken != null && latest.appAccountToken.toLowerCase() !== user.id.toLowerCase()) ||
+      latest.originalTransactionId !== txnInfo.originalTransactionId) {
+      return NextResponse.json({ error: 'Invalid current transaction' }, { status: 409 })
+    }
+    let entitlement
+    try { entitlement = appleEntitlement(current) } catch {
+      return NextResponse.json({ error: 'Apple subscription is not currently active', code: 'apple_subscription_not_active' }, { status: 409 })
+    }
+    if (entitlement.status !== 'active' || !entitlement.accessUntil) {
+      return NextResponse.json({ error: 'Apple subscription is not currently active', code: 'apple_subscription_not_active' }, { status: 409 })
+    }
+    txnInfo = latest
+    plan = entitlement.plan as 'pro' | 'team'
 
     // Update subscription using admin client (bypasses RLS for server-side updates)
     const admin = createAdminClient()
@@ -52,127 +74,34 @@ export async function POST(request: Request) {
     const update: Record<string, unknown> = {
       plan,
       status: 'active',
-      payment_provider: 'apple',
-      apple_product_id: productId,
-      apple_transaction_id: transactionId,
-      cancel_at_period_end: false,
-      pending_plan: null,
-      admin_override: false,
-      current_period_start: new Date().toISOString(),
+      apple_product_id: latest.productId,
+      current_period_start: new Date(latest.purchaseDate!).toISOString(),
+    }
+    if (current.renewal?.autoRenewStatus === 0 || current.renewal?.autoRenewStatus === 1) {
+      update.cancel_at_period_end = current.renewal.autoRenewStatus === 0
+      const nextPlan = current.renewal.autoRenewProductId && PRODUCT_TO_PLAN[current.renewal.autoRenewProductId]
+      if (nextPlan) update.pending_plan = nextPlan === plan ? null : nextPlan
     }
 
-    // Set period end from Apple's transaction data if available
-    if (txnInfo.expiresDate) {
-      update.current_period_end = new Date(txnInfo.expiresDate).toISOString()
+    // A verified grace deadline is the access end, even after the paid period expires.
+    update.current_period_end = new Date(entitlement.accessUntil).toISOString()
+
+    const legacy = txnInfo.appAccountToken == null
+    const { data: saved, error } = await admin.rpc(legacy ? 'restore_verified_apple_subscription' : 'apply_verified_apple_subscription', {
+      p_user_id: user.id, p_original_id: txnInfo.originalTransactionId!,
+      p_signed_at: txnInfo.signedDate!, p_patch: update as Json,
+    })
+    if (legacy && error?.code === 'P0002') {
+      return NextResponse.json({ error: 'This older purchase is not linked to this Amida account. Contact support.', code: 'legacy_purchase_not_linked' }, { status: 409 })
     }
+    if (error || !saved) throw new Error('Apple subscription could not be saved')
 
-    await admin.from('subscriptions').update(update).eq('user_id', user.id)
-
+    if (typeof saved !== 'object' || Array.isArray(saved) || saved.applied !== true) {
+      return NextResponse.json({ error: 'A newer subscription update already exists. Refresh your plan.', code: 'newer_subscription_state' }, { status: 409 })
+    }
     return NextResponse.json({ success: true, plan })
-  } catch (err) {
-    console.error('IAP validation error:', err)
+  } catch {
+    console.error('IAP validation failed')
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
-}
-
-type TransactionInfo = {
-  expiresDate?: number
-  originalTransactionId?: string
-}
-
-/**
- * Verify transaction with Apple App Store Server API v2.
- * Returns transaction info if valid, null if invalid.
- */
-async function verifyWithApple(transactionId: string): Promise<TransactionInfo | null> {
-  const keyId = process.env.APPLE_IAP_KEY_ID
-  const issuerId = process.env.APPLE_IAP_ISSUER_ID
-  const privateKey = process.env.APPLE_IAP_PRIVATE_KEY
-
-  // If Apple credentials aren't configured, allow ONLY in non-production (dev).
-  // In production this must fail closed, or anyone could claim a paid plan.
-  if (!keyId || !issuerId || !privateKey) {
-    if (process.env.NODE_ENV === 'production') {
-      console.error('Apple IAP credentials not configured in production — rejecting verification')
-      return null
-    }
-    console.warn('Apple IAP credentials not configured — skipping verification (dev mode)')
-    return {}
-  }
-
-  try {
-    const token = await generateAppleJWT(keyId, issuerId, privateKey)
-
-    const isSandbox = process.env.NODE_ENV !== 'production'
-    const baseUrl = isSandbox
-      ? 'https://api.storekit-sandbox.itunes.apple.com'
-      : 'https://api.storekit.itunes.apple.com'
-
-    const response = await fetch(`${baseUrl}/inApps/v1/transactions/${transactionId}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-
-    if (!response.ok) {
-      console.error('Apple API error:', response.status, await response.text())
-      return null
-    }
-
-    const data = await response.json()
-
-    if (!data.signedTransactionInfo) return null
-
-    // Decode the signed transaction JWS to extract period info
-    const decoded = decodeJWSPayload(data.signedTransactionInfo)
-
-    return {
-      expiresDate: decoded?.expiresDate as number | undefined,
-      originalTransactionId: decoded?.originalTransactionId as string | undefined,
-    }
-  } catch (err) {
-    console.error('Apple verification failed:', err)
-    return null
-  }
-}
-
-/**
- * Decode a JWS payload (without full signature verification).
- * Full JWS verification with Apple's root certificate can be added later.
- */
-function decodeJWSPayload(jws: string): Record<string, unknown> | null {
-  try {
-    const parts = jws.split('.')
-    if (parts.length !== 3) return null
-    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'))
-  } catch {
-    return null
-  }
-}
-
-/**
- * Generate a JWT for Apple App Store Server API authentication.
- * Uses ES256 algorithm with Apple's private key.
- */
-async function generateAppleJWT(keyId: string, issuerId: string, privateKey: string): Promise<string> {
-  const header = { alg: 'ES256', kid: keyId, typ: 'JWT' }
-  const now = Math.floor(Date.now() / 1000)
-  const payload = {
-    iss: issuerId,
-    iat: now,
-    exp: now + 3600,
-    aud: 'appstoreconnect-v1',
-    bid: 'com.babalisk.amida',
-  }
-
-  const enc = (obj: unknown) => Buffer.from(JSON.stringify(obj)).toString('base64url')
-
-  const headerB64 = enc(header)
-  const payloadB64 = enc(payload)
-  const signingInput = `${headerB64}.${payloadB64}`
-
-  const crypto = await import('crypto')
-  const sign = crypto.createSign('SHA256')
-  sign.update(signingInput)
-  const signature = sign.sign(privateKey, 'base64url')
-
-  return `${signingInput}.${signature}`
 }

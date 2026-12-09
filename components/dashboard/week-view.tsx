@@ -160,15 +160,15 @@ export function WeekView({ className }: WeekViewProps) {
               key={i}
               className={cn(
                 'relative flex items-stretch gap-3 px-1 transition-colors',
-                today ? 'py-1.5' : 'py-1',
+                'py-0.5',
                 isPast && !today && 'opacity-40',
               )}
             >
               {/* Date column */}
-              <div className={cn('flex items-center gap-2 shrink-0 w-[90px]', today && 'relative')}>
+              <div className={cn('flex items-center gap-2 shrink-0 w-[76px]', today && 'relative')}>
                 <div
                   className={cn(
-                    'flex items-center justify-center w-8 h-8 rounded-full text-sm font-bold tabular-nums shrink-0',
+                    'flex items-center justify-center w-7 h-7 rounded-full text-sm font-bold tabular-nums shrink-0',
                     today ? 'bg-primary text-primary-foreground' : 'text-foreground',
                   )}
                 >
@@ -185,7 +185,7 @@ export function WeekView({ className }: WeekViewProps) {
               </div>
 
               {/* Events */}
-              <div className="flex-1 min-w-0 flex flex-col gap-1 justify-center min-h-[32px]">
+              <div className="flex-1 min-w-0 flex flex-col gap-1 justify-center min-h-7">
                 {hasGigs ? (
                   gigs.map((gig, j) => (
                     <Link

@@ -14,22 +14,31 @@ export async function GET() {
   }
 
   // Get current user's company
-  const { data: membership } = await supabase
+  const { data: membership, error: membershipError } = await supabase
     .from('company_members')
     .select('company_id')
     .eq('user_id', user.id)
-    .single()
+    .is('removed_at', null)
+    .maybeSingle()
+
+  if (membershipError) {
+    return NextResponse.json({ error: 'Could not verify membership' }, { status: 500 })
+  }
 
   if (!membership) {
     return NextResponse.json({ error: 'No company found' }, { status: 404 })
   }
 
   // Get all members of this company (including soft-deleted for identity display)
-  const { data: rawMembers } = await supabase
+  const { data: rawMembers, error: membersError } = await supabase
     .from('company_members')
     .select('id, user_id, role, joined_at, removed_at, full_name')
     .eq('company_id', membership.company_id)
     .order('joined_at')
+
+  if (membersError) {
+    return NextResponse.json({ error: 'Could not load members' }, { status: 500 })
+  }
 
   const members = rawMembers || []
   if (members.length === 0) {

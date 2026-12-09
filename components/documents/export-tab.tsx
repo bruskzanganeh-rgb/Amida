@@ -1,6 +1,7 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect, useRef } from 'react'
+import { ExportAccountBoundary } from './export-account-boundary'
 import { useTranslations } from 'next-intl'
 import { createClient } from '@/lib/supabase/client'
 import { formatYMD } from '@/lib/dates'
@@ -12,7 +13,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Loader2, Download, FileArchive, FileText, FolderOpen } from 'lucide-react'
 import { toast } from 'sonner'
 import { useFormatLocale } from '@/lib/hooks/use-format-locale'
-import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
+import { currencyTotals } from '@/lib/currency/totals'
 import { getCompanyDocuments, getDocumentSignedUrl } from '@/lib/supabase/document-storage'
 import useSWR from 'swr'
 
@@ -21,10 +22,24 @@ const currentYear = new Date().getFullYear()
 type ExportType = 'expenses' | 'invoices' | 'documents'
 
 export default function ExportTab() {
+  return (
+    <ExportAccountBoundary fallback={<Loader2 className="h-5 w-5 animate-spin" />}>
+      <AccountExport />
+    </ExportAccountBoundary>
+  )
+}
+
+function AccountExport() {
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
   const t = useTranslations('expense')
   const td = useTranslations('documents')
   const formatLocale = useFormatLocale()
-  const { symbol: baseCurrencySymbol } = useBaseCurrency()
   const [exporting, setExporting] = useState<string | null>(null)
   const [fromYear, setFromYear] = useState(currentYear.toString())
   const [fromMonth, setFromMonth] = useState('1')
@@ -34,30 +49,43 @@ export default function ExportTab() {
   const supabase = createClient()
 
   // Load expense data
-  const { data: allExpenses, isLoading: loadingExpenses } = useSWR('export-expenses-summary', async () => {
-    const { data } = await supabase
+  const {
+    data: allExpenses,
+    isLoading: loadingExpenses,
+    error: errorExpenses,
+    mutate: retryExpenses,
+  } = useSWR('export-expenses-summary', async () => {
+    const { data, error } = await supabase
       .from('expenses')
-      .select('date, amount, amount_base, attachment_url')
+      .select('date, amount, currency, attachment_url')
       .order('date', { ascending: false })
+    if (error) throw error
     return data || []
   })
 
   // Load invoice data
-  const { data: allInvoices, isLoading: loadingInvoices } = useSWR('export-invoices-summary', async () => {
-    const { data } = await supabase
+  const {
+    data: allInvoices,
+    isLoading: loadingInvoices,
+    error: errorInvoices,
+    mutate: retryInvoices,
+  } = useSWR('export-invoices-summary', async () => {
+    const { data, error } = await supabase
       .from('invoices')
       .select('id, invoice_number, invoice_date, total, status, currency, original_pdf_url')
       .order('invoice_date', { ascending: false })
+    if (error) throw error
     return data || []
   })
 
   // Load company documents
-  const { data: allDocuments, isLoading: loadingDocuments } = useSWR('export-documents-summary', async () => {
-    try {
-      return await getCompanyDocuments()
-    } catch {
-      return []
-    }
+  const {
+    data: allDocuments,
+    isLoading: loadingDocuments,
+    error: errorDocuments,
+    mutate: retryDocuments,
+  } = useSWR('export-documents-summary', async () => {
+    return await getCompanyDocuments()
   })
 
   const loading = loadingExpenses || loadingInvoices || loadingDocuments
@@ -78,9 +106,9 @@ export default function ExportTab() {
     return date && date >= fromDate && date <= toDate
   })
 
-  const totalExpenseAmount = expensesInRange.reduce((sum, e) => sum + (e.amount_base || e.amount), 0)
+  const expenseTotals = currencyTotals(expensesInRange)
   const withReceipts = expensesInRange.filter((e) => e.attachment_url).length
-  const totalInvoiceAmount = invoicesInRange.reduce((sum, i) => sum + (i.total || 0), 0)
+  const invoiceTotals = currencyTotals(invoicesInRange.map((i) => ({ amount: i.total, currency: i.currency })))
 
   // Available years from all data sources
   const allYears = new Set<number>()
@@ -96,7 +124,7 @@ export default function ExportTab() {
   const months = Array.from({ length: 12 }, (_, i) => i + 1)
 
   function monthLabel(m: number) {
-    return new Date(2024, m - 1).toLocaleDateString('sv-SE', { month: 'long' })
+    return new Date(2024, m - 1).toLocaleDateString(formatLocale, { month: 'long' })
   }
 
   function toggleType(type: ExportType) {
@@ -148,6 +176,10 @@ export default function ExportTab() {
       return
     }
 
+    let incomplete = false
+    const requireComplete = () => {
+      if (incomplete) throw new Error(td('incompleteExport'))
+    }
     setExporting(format)
     try {
       const onlyExpenses =
@@ -193,6 +225,7 @@ export default function ExportTab() {
             params.set('skipAttachments', 'true')
           }
           const response = await fetch(`/api/expenses/export?${params}`)
+          if (!response.ok) incomplete = true
           if (response.ok) {
             const pdfBytes = await response.arrayBuffer()
             try {
@@ -200,6 +233,7 @@ export default function ExportTab() {
               const pages = await mergedPdf.copyPages(expensePdf, expensePdf.getPageIndices())
               pages.forEach((page) => mergedPdf.addPage(page))
             } catch (e) {
+              incomplete = true
               console.error('Failed to merge expense PDF:', e)
             }
           }
@@ -211,6 +245,7 @@ export default function ExportTab() {
             // Generated invoice PDF
             try {
               const response = await fetch(`/api/invoices/${invoice.id}/pdf`)
+              if (!response.ok) incomplete = true
               if (response.ok) {
                 const pdfBytes = await response.arrayBuffer()
                 const invoicePdf = await PDFDocument.load(pdfBytes)
@@ -218,22 +253,26 @@ export default function ExportTab() {
                 pages.forEach((page) => mergedPdf.addPage(page))
               }
             } catch {
+              incomplete = true
               console.error(`Failed to fetch invoice PDF: ${invoice.invoice_number}`)
             }
             // Original uploaded PDF (if exists)
             if (invoice.original_pdf_url) {
               try {
                 const pdfBytes = await fetchOriginalPdfBytes(invoice.id)
+                if (!pdfBytes) incomplete = true
                 if (pdfBytes) {
                   try {
                     const originalPdf = await PDFDocument.load(pdfBytes)
                     const pages = await mergedPdf.copyPages(originalPdf, originalPdf.getPageIndices())
                     pages.forEach((page) => mergedPdf.addPage(page))
                   } catch (e) {
+                    incomplete = true
                     console.error(`Failed to merge original PDF for invoice ${invoice.invoice_number}:`, e)
                   }
                 }
               } catch {
+                incomplete = true
                 console.error(`Failed to fetch original PDF: ${invoice.invoice_number}`)
               }
             }
@@ -245,12 +284,19 @@ export default function ExportTab() {
           for (const doc of documentsInRange) {
             try {
               const signedUrl = await getDocumentSignedUrl(doc.file_path)
-              if (!signedUrl) continue
+              if (!signedUrl) {
+                incomplete = true
+                continue
+              }
               const response = await fetch(signedUrl)
-              if (!response.ok) continue
+              if (!response.ok) {
+                incomplete = true
+                continue
+              }
 
               const fileBytes = await response.arrayBuffer()
               const ext = doc.file_name.split('.').pop()?.toLowerCase() || ''
+              if (!['pdf', 'jpg', 'jpeg', 'png'].includes(ext)) incomplete = true
 
               if (ext === 'pdf') {
                 try {
@@ -258,6 +304,7 @@ export default function ExportTab() {
                   const pages = await mergedPdf.copyPages(docPdf, docPdf.getPageIndices())
                   pages.forEach((page) => mergedPdf.addPage(page))
                 } catch (e) {
+                  incomplete = true
                   console.error(`Failed to merge document PDF: ${doc.file_name}`, e)
                 }
               } else if (['jpg', 'jpeg', 'png'].includes(ext)) {
@@ -277,15 +324,18 @@ export default function ExportTab() {
                     height: imgHeight * scale,
                   })
                 } catch (e) {
+                  incomplete = true
                   console.error(`Failed to embed image: ${doc.file_name}`, e)
                 }
               }
             } catch {
+              incomplete = true
               console.error(`Failed to fetch document: ${doc.file_name}`)
             }
           }
         }
 
+        requireComplete()
         const finalPdfBytes = await mergedPdf.save()
         downloadBlob(
           new Blob([finalPdfBytes.buffer as ArrayBuffer], { type: 'application/pdf' }),
@@ -328,6 +378,7 @@ export default function ExportTab() {
           locale: formatLocale,
         })
         const response = await fetch(`/api/expenses/export?${params}`)
+        if (!response.ok) incomplete = true
         if (response.ok) {
           const expenseZipBlob = await response.arrayBuffer()
           const expenseZip = await JSZip.loadAsync(expenseZipBlob)
@@ -347,23 +398,27 @@ export default function ExportTab() {
         for (const invoice of invoicesInRange) {
           try {
             const response = await fetch(`/api/invoices/${invoice.id}/pdf`)
+            if (!response.ok) incomplete = true
             if (response.ok) {
               const pdfBlob = await response.arrayBuffer()
               const fileName = `Faktura_${invoice.invoice_number}_${invoice.invoice_date}.pdf`
               folder.file(fileName, pdfBlob)
             }
           } catch {
+            incomplete = true
             console.error(`Failed to fetch invoice PDF: ${invoice.invoice_number}`)
           }
           // Original uploaded PDF
           if (invoice.original_pdf_url) {
             try {
               const pdfBlob = await fetchOriginalPdfBytes(invoice.id)
+              if (!pdfBlob) incomplete = true
               if (pdfBlob) {
                 const fileName = `Faktura_${invoice.invoice_number}_${invoice.invoice_date}_original.pdf`
                 folder.file(fileName, pdfBlob)
               }
             } catch {
+              incomplete = true
               console.error(`Failed to fetch original PDF: ${invoice.invoice_number}`)
             }
           }
@@ -376,23 +431,28 @@ export default function ExportTab() {
         for (const doc of documentsInRange) {
           try {
             const signedUrl = await getDocumentSignedUrl(doc.file_path)
+            if (!signedUrl) incomplete = true
             if (signedUrl) {
               const response = await fetch(signedUrl)
+              if (!response.ok) incomplete = true
               if (response.ok) {
                 const fileBlob = await response.arrayBuffer()
                 folder.file(doc.file_name, fileBlob)
               }
             }
           } catch {
+            incomplete = true
             console.error(`Failed to fetch document: ${doc.file_name}`)
           }
         }
       }
 
+      requireComplete()
       const zipBuffer = await zip.generateAsync({ type: 'blob' })
       downloadBlob(zipBuffer, `Dokument_${fromDate}_${toDate}.zip`)
       toast.success(t('downloadedFile', { format: 'ZIP' }))
     } catch (err) {
+      if (!mounted.current) return
       toast.error(err instanceof Error ? err.message : t('exportFailed'))
     } finally {
       setExporting(null)
@@ -400,6 +460,7 @@ export default function ExportTab() {
   }
 
   function downloadBlob(blob: Blob | ArrayBuffer, filename: string) {
+    if (!mounted.current) throw new Error('Export view closed')
     const b = blob instanceof Blob ? blob : new Blob([blob])
     const url = window.URL.createObjectURL(b)
     const a = document.createElement('a')
@@ -409,6 +470,23 @@ export default function ExportTab() {
     a.click()
     window.URL.revokeObjectURL(url)
     document.body.removeChild(a)
+  }
+
+  if (errorExpenses || errorInvoices || errorDocuments) {
+    return (
+      <div role="alert" className="max-w-xl mx-auto rounded-lg border p-5 space-y-3">
+        <p>{td('exportLoadError')}</p>
+        <Button
+          variant="outline"
+          disabled={loading}
+          onClick={() => {
+            void Promise.allSettled([retryExpenses(), retryInvoices(), retryDocuments()])
+          }}
+        >
+          {td('retryLoad')}
+        </Button>
+      </div>
+    )
   }
 
   if (loading) {
@@ -520,6 +598,7 @@ export default function ExportTab() {
           {/* Summary */}
           <div className="rounded-lg bg-muted/50 p-4 space-y-2">
             <h4 className="font-medium">{td('selectedPeriod')}</h4>
+            <p className="text-xs text-muted-foreground">{td('originalCurrencyTotals')}</p>
             <div className="grid grid-cols-2 gap-2 text-sm">
               {selectedTypes.has('expenses') && (
                 <>
@@ -534,7 +613,12 @@ export default function ExportTab() {
                   <div className="col-span-2">
                     <span className="text-muted-foreground">{t('totalSum')}:</span>
                     <span className="ml-2 font-medium">
-                      {Math.round(totalExpenseAmount).toLocaleString(formatLocale)} {baseCurrencySymbol}
+                      {expenseTotals
+                        .map(
+                          ({ currency, amount }) =>
+                            `${amount.toLocaleString(formatLocale, { maximumFractionDigits: 2 })} ${currency || td('currencyUnknown')}`,
+                        )
+                        .join(' · ') || '—'}
                     </span>
                   </div>
                 </>
@@ -548,7 +632,12 @@ export default function ExportTab() {
                   <div>
                     <span className="text-muted-foreground">{td('invoiceTotal')}:</span>
                     <span className="ml-2 font-medium">
-                      {Math.round(totalInvoiceAmount).toLocaleString(formatLocale)} {baseCurrencySymbol}
+                      {invoiceTotals
+                        .map(
+                          ({ currency, amount }) =>
+                            `${amount.toLocaleString(formatLocale, { maximumFractionDigits: 2 })} ${currency || td('currencyUnknown')}`,
+                        )
+                        .join(' · ') || '—'}
                     </span>
                   </div>
                 </>
@@ -619,7 +708,7 @@ export default function ExportTab() {
             </div>
 
             {selectedTypes.has('expenses') && expensesInRange.length > 0 && withReceipts === 0 && (
-              <p className="text-xs text-amber-600 mt-2">{t('noReceiptsForMonth')}</p>
+              <p className="text-xs text-amber-600 mt-2">{td('noAttachmentsForPeriod')}</p>
             )}
           </div>
         </CardContent>

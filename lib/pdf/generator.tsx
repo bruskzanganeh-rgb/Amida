@@ -1,3 +1,5 @@
+import { invoiceVatDisplay } from '@/lib/invoices/vat-display'
+import { invoicePaymentTermsDays } from '@/lib/invoices/payment-terms'
 import React from 'react'
 import { Document, Page, Text, View, StyleSheet, Image, renderToBuffer } from '@react-pdf/renderer'
 
@@ -502,29 +504,13 @@ function InvoicePDF({
 }: GeneratePdfParams) {
   const fmt = (amount: number) => formatCurrencyPdf(amount, currency)
   const l = getLabels(locale)
+  const termsDays = invoicePaymentTermsDays(invoice.invoice_date, invoice.due_date, client.payment_terms)
   const invoiceLines =
     lines && lines.length > 0
       ? lines
       : [{ description: l.invoicedAmount, amount: invoice.subtotal, vat_rate: invoice.vat_rate }]
 
-  // Group lines by VAT rate and calculate underlag (base amount) for each
-  const vatGroups = invoiceLines.reduce(
-    (acc, line) => {
-      const rate = line.vat_rate ?? 0
-      if (!acc[rate]) {
-        acc[rate] = { underlag: 0, vat: 0 }
-      }
-      acc[rate].underlag += line.amount
-      acc[rate].vat += (line.amount * rate) / 100
-      return acc
-    },
-    {} as Record<number, { underlag: number; vat: number }>,
-  )
-
-  // Sort VAT rates (0% first, then ascending)
-  const sortedVatRates = Object.keys(vatGroups)
-    .map(Number)
-    .sort((a, b) => a - b)
+  const vatDisplay = invoiceVatDisplay(invoiceLines, invoice.subtotal, invoice.vat_amount, !!invoice.reverse_charge)
 
   return (
     <Document>
@@ -571,7 +557,7 @@ function InvoicePDF({
         {(company.our_reference ||
           invoice.reference_person_override ||
           client.reference_person ||
-          client.payment_terms) && (
+          termsDays !== null) && (
           <View style={styles.invoiceDetailsSection}>
             {company.our_reference && (
               <View style={styles.invoiceDetailItem}>
@@ -591,12 +577,12 @@ function InvoicePDF({
                 </Text>
               </View>
             )}
-            {client.payment_terms && (
+            {termsDays !== null && (
               <View style={styles.invoiceDetailItem}>
                 <Text>
                   <Text style={styles.invoiceDetailLabel}>{l.paymentTerms} </Text>
                   <Text style={styles.invoiceDetailValue}>
-                    {client.payment_terms} {l.daysNet}
+                    {termsDays} {l.daysNet}
                   </Text>
                 </Text>
               </View>
@@ -665,19 +651,22 @@ function InvoicePDF({
               <Text style={styles.totalLabel}>{l.subtotal}</Text>
               <Text style={styles.totalValue}>{fmt(invoice.subtotal)}</Text>
             </View>
-            {sortedVatRates.map((rate) => (
+            {vatDisplay.groups.map(({rate, basis, amount}) => (
               <View key={rate} style={styles.totalRow}>
                 <Text style={styles.vatUnderlag}>
                   {l.vat} {rate}% ({l.basis}{' '}
-                  {vatGroups[rate].underlag.toLocaleString('sv-SE', {
+                  {basis.toLocaleString('sv-SE', {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,
                   })}
                   )
                 </Text>
-                <Text style={styles.totalValue}>{fmt(vatGroups[rate].vat)}</Text>
+                <Text style={styles.totalValue}>{fmt(amount)}</Text>
               </View>
             ))}
+            {vatDisplay.groups.length === 0 && <View style={styles.totalRow}>
+              <Text style={styles.totalLabel}>{l.vat}</Text><Text style={styles.totalValue}>{fmt(vatDisplay.amount)}</Text>
+            </View>}
             <View style={styles.grandTotalRow}>
               <Text style={styles.grandTotalLabel}>{l.totalDue}</Text>
               <Text style={styles.grandTotalValue}>{fmt(invoice.total)}</Text>

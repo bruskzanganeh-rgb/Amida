@@ -8,14 +8,14 @@ import { format, type Locale } from 'date-fns'
 import { parseLocalDate } from '@/lib/dates'
 import Link from 'next/link'
 import { fmtFee } from '@/lib/currency/format'
-import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
 
 export type PendingGig = {
   id: string
   date: string
   client: { name: string } | null
   status: string
-  fee: number
+  fee: number | null
+  currency: string | null
   response_deadline: string | null
 }
 
@@ -46,8 +46,8 @@ function formatGigDate(gig: NeedsActionGig, locale: Locale): string {
   if (!gig.total_days || gig.total_days === 1) {
     return format(parseLocalDate(gig.date), 'd MMM', { locale })
   }
-  const start = format(new Date(gig.start_date!), 'd MMM', { locale })
-  const end = format(new Date(gig.end_date!), 'd MMM', { locale })
+  const start = format(parseLocalDate(gig.start_date || gig.date), 'd MMM', { locale })
+  const end = format(parseLocalDate(gig.end_date || gig.start_date || gig.date), 'd MMM', { locale })
   return `${start} - ${end}`
 }
 
@@ -64,24 +64,23 @@ export function ActionRequiredCard({
 }: Props) {
   const t = useTranslations('dashboard')
   const tGig = useTranslations('gig')
-  const { symbol: baseCurrencySymbol } = useBaseCurrency()
 
   const totalCount = pendingGigs.length + needsActionGigs.length
   if (totalCount === 0) return null
 
   return (
-    <Card className="border-amber-200 bg-amber-50/50 dark:bg-amber-950/20 dark:border-amber-800">
-      <CardHeader className="pb-2 pt-4">
-        <CardTitle className="text-sm font-medium text-amber-700 dark:text-amber-400 flex items-center gap-1.5">
-          <AlertTriangle className="h-4 w-4" />
+    <Card className="border-border bg-card gap-2 py-3">
+      <CardHeader className="pb-0 pt-0 px-4">
+        <CardTitle className="text-sm font-medium text-foreground flex items-center gap-1.5">
+          <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
           {t('actionRequired')}
         </CardTitle>
       </CardHeader>
-      <CardContent className="pb-4 space-y-4 divide-y divide-amber-200 dark:divide-amber-800 [&>*]:pt-4 [&>*:first-child]:pt-0">
+      <CardContent className="pb-0 px-4 space-y-4 divide-y divide-border [&>*]:pt-4 [&>*:first-child]:pt-0">
         {pendingGigs.length > 0 && (
           <div>
             <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-medium text-amber-700 dark:text-amber-400">{t('needsResponse')}</span>
+              <span className="text-xs font-medium text-muted-foreground">{t('needsResponse')}</span>
               <span className="text-xs text-muted-foreground">{t('pendingCount', { count: pendingGigs.length })}</span>
             </div>
             <div className="space-y-1.5">
@@ -91,7 +90,7 @@ export function ActionRequiredCard({
                   <div
                     key={gig.id}
                     className={`flex items-center justify-between py-2 px-3 rounded-lg text-xs transition-colors ${
-                      deadlineInfo?.urgent ? 'bg-red-500/10' : 'bg-white/60 dark:bg-white/5'
+                      deadlineInfo?.urgent ? 'bg-red-500/10' : 'bg-muted/40'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
@@ -110,11 +109,12 @@ export function ActionRequiredCard({
                     </div>
                     <div className="flex items-center gap-2 flex-shrink-0">
                       <span className="font-semibold">
-                        {gig.fee?.toLocaleString(formatLocale) || '—'} {baseCurrencySymbol}
+                        {gig.fee === null ? '—' : `${gig.fee.toLocaleString(formatLocale)} ${gig.currency || '—'}`}
                       </span>
                       <Link
                         href="/gigs"
-                        className="p-1.5 rounded-lg bg-amber-500/20 text-amber-600 dark:text-amber-400 hover:bg-amber-500/30 transition-colors"
+                        aria-label={t('viewAll')}
+                        className="inline-flex h-11 w-11 items-center justify-center rounded-lg text-foreground hover:bg-accent transition-colors"
                       >
                         <ArrowUpRight className="w-3 h-3" />
                       </Link>
@@ -129,7 +129,7 @@ export function ActionRequiredCard({
         {needsActionGigs.length > 0 && (
           <div>
             <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-medium text-amber-700 dark:text-amber-400">{tGig('needsAction')}</span>
+              <span className="text-xs font-medium text-muted-foreground">{tGig('needsAction')}</span>
               <span className="text-xs text-muted-foreground">
                 {t('pendingCount', { count: needsActionGigs.length })}
               </span>
@@ -138,7 +138,7 @@ export function ActionRequiredCard({
               {needsActionGigs.slice(0, 5).map((gig) => (
                 <div
                   key={gig.id}
-                  className="py-2 px-3 rounded-lg text-xs bg-white/60 dark:bg-white/5 transition-colors"
+                  className="py-2 px-3 rounded-lg text-xs bg-muted/40 transition-colors"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
@@ -154,7 +154,7 @@ export function ActionRequiredCard({
                       </div>
                     </div>
                     {gig.fee !== null && (
-                      <span className="font-semibold shrink-0">{fmtFee(gig.fee, gig.currency)}</span>
+                      <span className="font-semibold shrink-0">{gig.currency ? fmtFee(gig.fee, gig.currency) : `${gig.fee.toLocaleString(formatLocale)} —`}</span>
                     )}
                   </div>
                   <div className="flex items-center justify-between mt-1.5">
@@ -184,7 +184,8 @@ export function ActionRequiredCard({
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="h-7 w-7"
+                          className="h-11 w-11"
+                          aria-label={tGig('acceptGig')}
                           onClick={() => onStatusChange(gig.id, 'accepted')}
                         >
                           <Check className="h-3.5 w-3.5 text-green-600" />
@@ -192,7 +193,8 @@ export function ActionRequiredCard({
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="h-7 w-7"
+                          className="h-11 w-11"
+                          aria-label={tGig('declineGig')}
                           onClick={() => onStatusChange(gig.id, 'declined')}
                         >
                           <X className="h-3.5 w-3.5 text-red-600" />

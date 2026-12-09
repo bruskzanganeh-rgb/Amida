@@ -1,18 +1,22 @@
 'use client'
 
+import styles from './gig-dialog.module.css'
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import type { Database, Json } from '@/lib/types/supabase'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Loader2, Paperclip, Upload, CalendarDays } from 'lucide-react'
+import { Loader2, Paperclip } from 'lucide-react'
 import { toast } from 'sonner'
+import { selectableClients } from '@/lib/clients/selectable'
 import { useTranslations } from 'next-intl'
 import { GigAttachments } from './gig-attachments'
+import { uploadPendingFiles } from '@/lib/uploads/retry-files'
 import { uploadGigAttachment } from '@/lib/supabase/storage'
 import { GigReceipts } from './gig-receipts'
 import { MultiDayDatePicker } from '@/components/ui/multi-day-date-picker'
@@ -22,6 +26,7 @@ import { cn } from '@/lib/utils'
 import { readJsonSafe } from '@/lib/http'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import { CreateClientDialog } from '@/components/clients/create-client-dialog'
+import { matchClient } from '@/lib/schedule/match-client'
 import { CreateGigTypeDialog } from '@/components/gig-types/create-gig-type-dialog'
 
 type Gig = {
@@ -47,7 +52,7 @@ type Gig = {
   gig_type: { name: string } | null
 }
 
-type Client = { id: string; name: string }
+type Client = { id: string; name: string; archived_at: string | null }
 type GigType = { id: string; name: string; vat_rate: number }
 type Position = { id: string; name: string }
 
@@ -116,61 +121,78 @@ export function GigDialog({
   >({})
   const [parsingSessions, setParsingSessions] = useState<Record<string, boolean>>({})
   const [scanningSchedule, setScanningSchedule] = useState(false)
+  const latestScheduleTexts = useRef(scheduleTexts)
+  latestScheduleTexts.current = scheduleTexts
   const [scheduleFiles, setScheduleFiles] = useState<File[]>([])
   const scheduleFileRef = useRef<HTMLInputElement>(null)
-  const [dateEntryMode, setDateEntryMode] = useState<'choose' | 'manual' | 'import'>('choose')
+  const [persistedGigId, setPersistedGigId] = useState<string | null>(null)
+  const [scheduleUploadFailed, setScheduleUploadFailed] = useState(false)
   const [draftGigId, setDraftGigId] = useState<string | null>(null)
+  const draftRequestGeneration = useRef(0)
   const [manualExchangeRate, setManualExchangeRate] = useState<string>('')
   const [showCreateClient, setShowCreateClient] = useState(false)
   const [showCreateGigType, setShowCreateGigType] = useState(false)
   const [showCreatePosition, setShowCreatePosition] = useState(false)
   const [newPositionName, setNewPositionName] = useState('')
   const [creatingPosition, setCreatingPosition] = useState(false)
+  const [dirty, setDirty] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
   const formRef = useRef<HTMLFormElement>(null)
 
   const supabase = createClient()
 
   // The effective gig ID — either the existing gig or the draft
-  const effectiveGigId = isEditing ? gig.id : draftGigId
+  const effectiveGigId = isEditing ? gig.id : persistedGigId || draftGigId
 
-  // Create draft gig when dialog opens in create mode
-  const createDraft = useCallback(async () => {
-    try {
-      const res = await fetch('/api/gigs/draft', { method: 'POST' })
-      if (res.ok) {
-        const data = await readJsonSafe<{ id: string }>(res)
-        if (data?.id) setDraftGigId(data.id)
-      }
-    } catch (err) {
-      console.error('Failed to create draft:', err)
-      toast.error(tToast('draftCreateError'))
-    }
-  }, [tToast])
-
-  // Delete draft gig on cancel
+  // Delete only the draft returned by this creation request.
   const deleteDraft = useCallback(async (id: string) => {
     try {
-      await fetch(`/api/gigs/draft?id=${id}`, { method: 'DELETE' })
+      const response = await fetch(`/api/gigs/draft?id=${id}`, { method: 'DELETE' })
+      if (!response.ok) throw new Error('Draft cleanup failed')
     } catch (err) {
       console.error('Failed to delete draft:', err)
     }
   }, [])
 
-  // Clean up draft if the user closes the tab/browser while the dialog is
-  // open. `keepalive: true` lets the request survive the unload event.
+  const createDraft = useCallback(async (generation: number) => {
+    try {
+      const res = await fetch('/api/gigs/draft', { method: 'POST' })
+      if (!res.ok) throw new Error('Draft creation failed')
+      const data = await readJsonSafe<{ id: string }>(res)
+      if (!data?.id) throw new Error('Draft ID missing')
+      if (draftRequestGeneration.current !== generation) {
+        // Closing/reopening invalidates this request. Do not attach its draft
+        // to the next form, but let the response arrive so it can be removed.
+        await deleteDraft(data.id)
+        return
+      }
+      setDraftGigId(data.id)
+    } catch (err) {
+      console.error('Failed to create draft:', err)
+      if (draftRequestGeneration.current === generation) toast.error(tToast('draftCreateError'))
+    }
+  }, [deleteDraft, tToast])
+
+  // Do not delete the draft in beforeunload: the user may cancel navigation.
+  // The existing abandoned-draft cleanup handles actual closed tabs.
   useEffect(() => {
-    if (!draftGigId) return
-    const handler = () => {
-      // Best-effort. Errors here can't be reported and there's nothing to do.
-      fetch(`/api/gigs/draft?id=${draftGigId}`, { method: 'DELETE', keepalive: true }).catch(() => {})
+    if (!open || !dirty) return
+    const handler = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
     }
     window.addEventListener('beforeunload', handler)
     return () => window.removeEventListener('beforeunload', handler)
-  }, [draftGigId])
+  }, [open, dirty])
 
   // Load clients, gig types and positions when dialog opens
   useEffect(() => {
+    const generation = ++draftRequestGeneration.current
     if (open) {
+      setDirty(false)
+      setPersistedGigId(null)
+      setScheduleUploadFailed(false)
+      setConfirmDiscard(false)
       setStep(1)
       loadClients()
       loadGigTypes()
@@ -182,8 +204,6 @@ export function GigDialog({
 
       setManualExchangeRate('')
 
-      // Reset date entry mode — skip chooser for edit or when a date is pre-selected
-      setDateEntryMode(gig ? 'manual' : 'choose')
 
       // Reset form for create mode
       if (!gig) {
@@ -206,7 +226,7 @@ export function GigDialog({
         setDateVenues({})
         setParsedSessions({})
         setParsingSessions({})
-        createDraft()
+        createDraft(generation)
       }
     } else {
       // Dialog closing — clean up draft if it still exists
@@ -215,6 +235,7 @@ export function GigDialog({
         setDraftGigId(null)
       }
     }
+    return () => { draftRequestGeneration.current = generation + 1 }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs only when dialog opens/closes; loader fns and form values are intentionally excluded to avoid re-triggering
   }, [open])
 
@@ -250,7 +271,7 @@ export function GigDialog({
   }, [gig, open])
 
   async function loadClients() {
-    const { data } = await supabase.from('clients').select('id, name').order('name')
+    const { data } = await supabase.from('clients').select('id, name, archived_at').order('name')
     setClients(data || [])
   }
 
@@ -335,6 +356,7 @@ export function GigDialog({
     e.preventDefault()
 
     if (selectedDates.length === 0) {
+      setStep(1)
       toast.warning(t('selectDate'))
       return
     }
@@ -358,7 +380,7 @@ export function GigDialog({
     const startDate = format(sortedDates[0], 'yyyy-MM-dd')
     const endDate = format(sortedDates[sortedDates.length - 1], 'yyyy-MM-dd')
 
-    const fee = formData.fee ? parseFloat(formData.fee) : null
+    const fee = formData.fee ? parseFloat(formData.fee) : 0
     const travelExpense = formData.travel_expense ? parseFloat(formData.travel_expense) : null
     const currency = (formData.currency || baseCurrency) as SupportedCurrency
 
@@ -462,84 +484,48 @@ export function GigDialog({
       })
     }
 
-    if (isEditing) {
-      // Update existing gig
-      const { error } = await supabase.from('gigs').update(gigData).eq('id', gig.id)
-
-      if (error) {
-        setLoading(false)
-        console.error('Error updating gig:', error)
-        toast.error(tToast('gigUpdateError', { error: error.message }))
-        return
-      }
-
-      // Delete old gig_dates and insert new ones
-      await supabase.from('gig_dates').delete().eq('gig_id', gig.id)
-
-      const gigDates = buildGigDates(gig.id)
-      const { error: datesError } = await supabase.from('gig_dates').insert(gigDates)
-      if (datesError) {
-        console.error('Error updating gig dates:', datesError)
-        toast.warning(tToast('gigDatesError'))
-      }
-
-      // Upload schedule files if imported (only new imports, not re-saves)
-      await uploadScheduleFiles(gig.id)
-    } else {
-      // Create mode — update the draft gig with real data
-      if (draftGigId) {
-        const { error } = await supabase.from('gigs').update(gigData).eq('id', draftGigId)
-
-        if (error) {
-          setLoading(false)
-          console.error('Error updating draft gig:', error)
-          toast.error(tToast('gigCreateError', { error: error.message }))
-          return
-        }
-
-        // Insert gig_dates
-        const gigDates = buildGigDates(draftGigId)
-        const { error: datesError } = await supabase.from('gig_dates').insert(gigDates)
-        if (datesError) {
-          console.error('Error inserting gig dates:', datesError)
-          toast.warning(tToast('gigDatesError'))
-        }
-
-        // Upload schedule files if imported
-        await uploadScheduleFiles(draftGigId)
-
-        toast.success(tToast('gigCreated'))
-        onCreated?.(draftGigId)
-        // Clear draft so closing doesn't delete it
-        setDraftGigId(null)
-      } else {
-        // Fallback: create without draft (if draft creation failed)
-        const { data: newGig, error } = await supabase.from('gigs').insert([gigData]).select().single()
-
-        if (error) {
-          setLoading(false)
-          console.error('Error creating gig:', error)
-          toast.error(tToast('gigCreateError', { error: error.message }))
-          return
-        }
-
-        const gigDates = buildGigDates(newGig.id)
-        const { error: datesError } = await supabase.from('gig_dates').insert(gigDates)
-        if (datesError) {
-          console.error('Error inserting gig dates:', datesError)
-          toast.warning(tToast('gigDatesError'))
-        }
-
-        await uploadScheduleFiles(newGig.id)
-
-        toast.success(tToast('gigCreated'))
-        onCreated?.(newGig.id)
-      }
+    const targetId = isEditing ? gig.id : persistedGigId || draftGigId
+    const { data: savedId, error: saveError } = await supabase.rpc('save_gig_with_dates', {
+      p_id: targetId,
+      p_gig: gigData,
+      p_dates: buildGigDates(targetId || ''),
+    })
+    if (saveError || !savedId) {
+      setLoading(false)
+      toast.error(tToast(isEditing ? 'gigUpdateError' : 'gigCreateError', {
+        error: saveError?.message || 'No saved gig returned',
+      }))
+      return
+    }
+    // The parent and dates are committed together before attachments are uploaded.
+    setPersistedGigId(savedId)
+    setDraftGigId(null)
+    const failedFiles = await uploadScheduleFiles(savedId)
+    if (failedFiles.length) {
+      toast.dismiss('gig-schedule-import')
+      setScheduleUploadFailed(true)
+      setDirty(true)
+      setLoading(false)
+      onSuccess()
+      return
+    }
+    setScheduleUploadFailed(false)
+    if (!isEditing) {
+      toast.success(tToast('gigCreated'))
+      onCreated?.(savedId)
     }
 
     setLoading(false)
     onSuccess()
     onOpenChange(false)
+  }
+
+  function handleScheduleTextsChange(next: Record<string, string>) {
+    // Parsed sessions only describe the text from which they were produced.
+    setParsedSessions((previous) => Object.fromEntries(
+      Object.entries(previous).filter(([date]) => scheduleTexts[date] === next[date]),
+    ))
+    setScheduleTexts(next)
   }
 
   async function handleParseScheduleText(date: string, text: string) {
@@ -563,7 +549,7 @@ export function GigDialog({
           sessions?: Record<string, { start: string; end: string | null; label?: string }[]>
         }>(res)
         const sessions = data?.sessions?.[date]
-        if (sessions) {
+        if (sessions && latestScheduleTexts.current[date] === text) {
           setParsedSessions((prev) => ({ ...prev, [date]: sessions }))
         }
       }
@@ -580,16 +566,9 @@ export function GigDialog({
 
   // Upload all imported schedule files as 'schedule' attachments on the gig.
   async function uploadScheduleFiles(gigId: string) {
-    if (scheduleFiles.length === 0) return
-    for (const file of scheduleFiles) {
-      try {
-        await uploadGigAttachment(gigId, file, 'schedule')
-      } catch (err) {
-        console.error('Schedule file upload error:', err)
-        toast.warning(tToast('scheduleUploadError'))
-      }
-    }
-    setScheduleFiles([])
+    const failed = await uploadPendingFiles(scheduleFiles, (file) => uploadGigAttachment(gigId, file, 'schedule'))
+    setScheduleFiles(failed)
+    return failed
   }
 
   type ParsedSession = { start: string; end: string | null; label?: string }
@@ -598,7 +577,6 @@ export function GigDialog({
     const files = e.target.files ? Array.from(e.target.files) : []
     if (files.length === 0) return
 
-    setDateEntryMode('import')
     setScanningSchedule(true)
 
     // Merge parsed results across all selected images/PDFs.
@@ -608,6 +586,7 @@ export function GigDialog({
     const dateSet = new Set<string>()
     let mergedProjectName = ''
     let mergedVenue = ''
+    let mergedOrganizer = ''
     let okCount = 0
 
     try {
@@ -628,6 +607,7 @@ export function GigDialog({
           venues?: Record<string, string>
           projectName?: string
           venue?: string
+          organizer?: string | null
         }>(res)
         okCount++
 
@@ -651,6 +631,7 @@ export function GigDialog({
         }
         if (result?.projectName && !mergedProjectName) mergedProjectName = result.projectName
         if (result?.venue && !mergedVenue) mergedVenue = result.venue
+        if (result?.organizer && !mergedOrganizer) mergedOrganizer = result.organizer
       }
 
       if (dateSet.size > 0) {
@@ -672,10 +653,14 @@ export function GigDialog({
       if (mergedVenue && !formData.venue) {
         setFormData((f) => ({ ...f, venue: mergedVenue }))
       }
+      const matchedClientId = matchClient(mergedOrganizer, clients)
+      if (matchedClientId) {
+        setFormData((f) => (f.client_id && f.client_id !== 'none' ? f : { ...f, client_id: matchedClientId }))
+      }
 
       if (okCount > 0) {
         setScheduleFiles((prev) => [...prev, ...files])
-        toast.success(tToast('scheduleScanned'))
+        toast.success(tToast('scheduleScanned'), { id: 'gig-schedule-import' })
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : tToast('unknownError')
@@ -690,7 +675,11 @@ export function GigDialog({
   }
 
   function handleCancel() {
-    // Draft cleanup happens in the useEffect when open changes to false
+    if (loading || scanningSchedule) return
+    if (dirty) {
+      setConfirmDiscard(true)
+      return
+    }
     onOpenChange(false)
   }
 
@@ -711,13 +700,32 @@ export function GigDialog({
 
   return (
     <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialog open={confirmDiscard} onOpenChange={setConfirmDiscard}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('discardTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>{t(persistedGigId ? 'discardAfterSaveDescription' : 'discardDescription')}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('keepEditing')}</AlertDialogCancel>
+            <AlertDialogAction onClick={() => { setDirty(false); onOpenChange(false) }}>
+              {t('discardChanges')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <Dialog open={open} onOpenChange={(next) => next ? onOpenChange(true) : handleCancel()}>
         <DialogContent
-          className="flex flex-col max-h-[90vh] p-0 gap-0 w-[calc(100vw-2rem)] md:max-w-7xl"
+          className={cn(styles.dialog, "flex flex-col max-h-[90vh] p-0 gap-0 w-[calc(100vw-2rem)] md:max-w-7xl")}
           style={{ maxWidth: 1280 }}
           onInteractOutside={(e) => e.preventDefault()}
         >
-          <form ref={formRef} onSubmit={handleSubmit} className="flex flex-col min-h-0 flex-1">
+          <form ref={formRef}
+            onChange={() => setDirty(true)}
+            onClickCapture={(event) => {
+              if ((event.target as HTMLElement).closest('[role="option"], [role="checkbox"], button[aria-pressed]')) setDirty(true)
+            }}
+            onSubmit={handleSubmit} className="flex flex-col min-h-0 flex-1">
             {/* Header */}
             <div className="px-6 pt-5 pb-4 border-b border-border/50 shrink-0">
               <DialogHeader>
@@ -734,12 +742,43 @@ export function GigDialog({
 
             {/* Main 2-column layout */}
             <div className="grid grid-cols-1 lg:grid-cols-2 min-h-0 flex-1 overflow-hidden">
-              {/* LEFT — Form (always on desktop, step 1 on mobile) */}
-              <div className={cn('overflow-y-auto px-5 py-4 space-y-3', !isLg && step !== 1 && 'hidden')}>
+              {/* Dates and import — first step */}
+              <div
+                className={cn(
+                  'lg:border-r border-border/40 bg-muted/30 p-4 flex flex-col overflow-y-auto',
+                  !isLg && step !== 1 && 'hidden',
+                )}
+              >
+                  <MultiDayDatePicker
+                    selectedDates={selectedDates}
+                    onDatesChange={setSelectedDates}
+                    disabled={loading || scanningSchedule}
+                    scheduleTexts={scheduleTexts}
+                    onScheduleTextsChange={handleScheduleTextsChange}
+                    onScanSchedule={handleScanSchedule}
+                    parsedSessions={parsedSessions}
+                    parsingSessions={parsingSessions}
+                    onParseScheduleText={handleParseScheduleText}
+                    commonVenue={formData.venue}
+                    onCommonVenueChange={(venue) => setFormData((previous) => ({ ...previous, venue }))}
+                    dateVenues={dateVenues}
+                    onDateVenuesChange={setDateVenues}
+                  />
+                <input
+                  ref={scheduleFileRef}
+                  type="file"
+                  accept=".pdf,.jpg,.jpeg,.png,.webp,.gif"
+                  multiple
+                  className="hidden"
+                  onChange={handleScheduleFileSelected}
+                />
+              </div>
+              {/* Details — second step on mobile */}
+              <div className={cn('overflow-y-auto px-5 py-4 space-y-3', !isLg && step !== 2 && 'hidden')}>
                 {/* Section: Gig Details */}
                 <div className={sectionCard}>
                   <p className={sectionHeader}>{t('sectionGig')}</p>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className={cn("grid gap-3", positions.length > 0 && "md:grid-cols-2")}>
                     <div className="space-y-1">
                       <Label className={fieldLabel}>
                         {t('type')} <span className="text-destructive">*</span>
@@ -783,7 +822,7 @@ export function GigDialog({
                             setFormData({ ...formData, position_id: value })
                           }}
                         >
-                          <SelectTrigger className="h-9 w-full truncate">
+                          <SelectTrigger className="h-9 w-full truncate" aria-label={t('position')}>
                             <SelectValue placeholder={t('selectPosition')} />
                           </SelectTrigger>
                           <SelectContent>
@@ -804,7 +843,7 @@ export function GigDialog({
                       <div />
                     )}
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 gap-3">
                     <div className="space-y-1">
                       <Label className={fieldLabel}>{t('projectName')}</Label>
                       <Input
@@ -814,15 +853,7 @@ export function GigDialog({
                         onChange={(e) => setFormData({ ...formData, project_name: e.target.value })}
                       />
                     </div>
-                    <div className="space-y-1">
-                      <Label className={fieldLabel}>{t('venue')}</Label>
-                      <Input
-                        className="h-9"
-                        placeholder={t('venuePlaceholder')}
-                        value={formData.venue}
-                        onChange={(e) => setFormData({ ...formData, venue: e.target.value })}
-                      />
-                    </div>
+
                   </div>
                 </div>
 
@@ -846,12 +877,12 @@ export function GigDialog({
                         setFormData({ ...formData, client_id: value })
                       }}
                     >
-                      <SelectTrigger className="h-9 w-full truncate">
+                      <SelectTrigger className="h-9 w-full truncate" aria-label={t('client')}>
                         <SelectValue placeholder={t('selectClient')} />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="none">{t('noClient')}</SelectItem>
-                        {clients.map((client) => (
+                        {selectableClients(clients, [formData.client_id, gig?.client_id]).map((client) => (
                           <SelectItem key={client.id} value={client.id}>
                             {client.name}
                           </SelectItem>
@@ -994,73 +1025,17 @@ export function GigDialog({
                 )}
               </div>
 
-              {/* RIGHT — Calendar (always on desktop, step 2 on mobile) */}
-              <div
-                className={cn(
-                  'border-t lg:border-t-0 lg:border-l border-border/40 bg-muted/30 p-4 flex flex-col overflow-y-auto',
-                  !isLg && step !== 2 && 'hidden',
-                )}
-              >
-                {dateEntryMode === 'choose' ? (
-                  <div className="flex-1 flex flex-col items-center justify-center">
-                    <p className="text-sm font-medium text-muted-foreground mb-8">{t('addDates')}</p>
-                    <div className="grid grid-cols-2 gap-4 px-4 w-full">
-                      <button
-                        type="button"
-                        className="group flex flex-col items-center justify-center gap-3 rounded-2xl bg-card border border-border shadow-sm cursor-pointer hover:border-primary hover:shadow-lg hover:-translate-y-1 transition-all duration-200 py-8 lg:aspect-square lg:py-0"
-                        onClick={() => handleScanSchedule()}
-                      >
-                        <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 group-hover:bg-primary/15 transition-colors">
-                          <Upload className="h-6 w-6 text-primary" />
-                        </div>
-                        <div className="text-center px-2">
-                          <span className="block text-[13px] font-semibold">{t('uploadSchedule')}</span>
-                          <span className="block text-[11px] text-muted-foreground mt-0.5">PDF, JPG, PNG</span>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        className="group flex flex-col items-center justify-center gap-3 rounded-2xl bg-card border border-border shadow-sm cursor-pointer hover:border-primary hover:shadow-lg hover:-translate-y-1 transition-all duration-200 py-8 lg:aspect-square lg:py-0"
-                        onClick={() => setDateEntryMode('manual')}
-                      >
-                        <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 group-hover:bg-primary/15 transition-colors">
-                          <CalendarDays className="h-6 w-6 text-primary" />
-                        </div>
-                        <div className="text-center px-2">
-                          <span className="block text-[13px] font-semibold">{t('enterManually')}</span>
-                          <span className="block text-[11px] text-muted-foreground mt-0.5">
-                            {t('enterManuallyHint')}
-                          </span>
-                        </div>
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <MultiDayDatePicker
-                    selectedDates={selectedDates}
-                    onDatesChange={setSelectedDates}
-                    disabled={loading || scanningSchedule}
-                    scheduleTexts={scheduleTexts}
-                    onScheduleTextsChange={setScheduleTexts}
-                    onScanSchedule={handleScanSchedule}
-                    parsedSessions={parsedSessions}
-                    parsingSessions={parsingSessions}
-                    onParseScheduleText={handleParseScheduleText}
-                    dateVenues={dateVenues}
-                    onDateVenuesChange={setDateVenues}
-                  />
-                )}
-                <input
-                  ref={scheduleFileRef}
-                  type="file"
-                  accept=".pdf,.jpg,.jpeg,.png,.webp,.gif"
-                  multiple
-                  className="hidden"
-                  onChange={handleScheduleFileSelected}
-                />
-              </div>
             </div>
 
+            {scheduleUploadFailed && (
+              <div role="alert" className="mx-5 my-2 shrink-0 max-h-32 overflow-y-auto rounded-lg border border-amber-300/60 bg-amber-50/60 p-3 text-sm text-foreground">
+                <p className="font-medium">{t('filesPendingTitle')}</p>
+                <p className="text-muted-foreground">{t('filesPendingDescription')}</p>
+                <ul className="mt-1 list-disc pl-4 break-all">
+                  {scheduleFiles.map((file, index) => <li key={`${file.name}-${index}`}>{file.name}</li>)}
+                </ul>
+              </div>
+            )}
             {/* Footer */}
             <div className="px-6 py-3 border-t border-border/50 flex items-center gap-2.5 shrink-0 bg-card">
               {!isLg && step === 2 && (
@@ -1085,7 +1060,7 @@ export function GigDialog({
                 }}
               >
                 {loading && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}
-                {!isLg && step === 1 ? tc('next') : isEditing ? t('saveChanges') : t('createGig')}
+                {!isLg && step === 1 ? tc('next') : scheduleUploadFailed ? t('saveRetryFiles') : isEditing ? t('saveChanges') : t('createGig')}
               </Button>
             </div>
           </form>

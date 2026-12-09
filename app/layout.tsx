@@ -1,3 +1,5 @@
+import { AuthPageBoundary } from '@/components/auth-page-boundary'
+import { NavigationGuardProvider } from 'nextjs-nav-guard'
 import type { Metadata, Viewport } from 'next'
 import { Geist, Geist_Mono } from 'next/font/google'
 import './globals.css'
@@ -14,6 +16,7 @@ import { SpeedInsights } from '@vercel/speed-insights/next'
 import { AuthHashHandler } from '@/components/auth-hash-handler'
 import { BottomNav } from '@/components/navigation/bottom-nav'
 import { SwRegister } from '@/components/sw-register'
+import { AccountDataBoundary } from '@/components/account-data-boundary'
 import { NativeInit } from '@/components/native-init'
 
 const geistSans = Geist({
@@ -86,9 +89,12 @@ export default async function RootLayout({
   return (
     <html lang={locale} suppressHydrationWarning>
       <body data-authed={user ? '' : undefined} className={`${geistSans.variable} ${geistMono.variable} antialiased`}>
+        <NavigationGuardProvider>
         <NextIntlClientProvider messages={messages}>
           <ThemeProvider>
             {user ? (
+              <AuthPageBoundary shell={
+              <AccountDataBoundary fallback={<div className="h-full bg-background animate-pulse" aria-busy="true" />} >
               <div className="h-full flex flex-col overflow-hidden">
                 <Header />
                 <main className="flex-1 overflow-y-auto overscroll-none bg-background">
@@ -98,6 +104,8 @@ export default async function RootLayout({
                 </main>
                 <BottomNav />
               </div>
+              </AccountDataBoundary>
+              }>{children}</AuthPageBoundary>
             ) : (
               children
             )}
@@ -105,10 +113,15 @@ export default async function RootLayout({
             <AuthHashHandler />
           </ThemeProvider>
         </NextIntlClientProvider>
+        </NavigationGuardProvider>
         <SwRegister />
         <NativeInit />
-        <Analytics />
-        <SpeedInsights />
+        {process.env.NODE_ENV === 'production' && (
+          <>
+            <Analytics mode="production" scriptSrc="/_vercel/insights/script.js" />
+            <SpeedInsights scriptSrc="/_vercel/speed-insights/script.js" />
+          </>
+        )}
       </body>
     </html>
   )

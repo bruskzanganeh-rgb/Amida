@@ -3,19 +3,8 @@
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { Check } from 'lucide-react'
-import { Button } from '@/components/ui/button'
-import { motion, type Variants } from 'framer-motion'
 import { readJsonSafe } from '@/lib/http'
-
-const fadeIn: Variants = {
-  hidden: { opacity: 0, y: 24 },
-  visible: { opacity: 1, y: 0, transition: { duration: 0.5, ease: [0.25, 0.4, 0.25, 1] } },
-}
-
-const stagger: Variants = {
-  hidden: {},
-  visible: { transition: { staggerChildren: 0.08 } },
-}
+import { formatBillingPrice, annualSavings, type BillingPrices } from '@/lib/billing-prices'
 
 type TierData = { priceMonthly: number; priceYearly: number; features: string[] }
 type TierConfig = { free: TierData; pro: TierData; team: TierData }
@@ -40,6 +29,24 @@ const featureLabels: Record<string, string> = {
 
 export function PricingSection() {
   const [tiers, setTiers] = useState<TierConfig>(DEFAULT_TIERS)
+  const [billingPrices,setBillingPrices]=useState<BillingPrices|null>(null)
+  const [priceRequest, setPriceRequest] = useState(0)
+  const [priceFailed, setPriceFailed] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    async function load() {
+      try {
+        const response = await fetch('/api/stripe/prices', { signal: controller.signal })
+        const prices = response.ok ? await readJsonSafe<BillingPrices>(response) : null
+        if (!prices) throw new Error('Prices unavailable')
+        if (!controller.signal.aborted) setBillingPrices(prices)
+      } catch {
+        if (!controller.signal.aborted) setPriceFailed(true)
+      }
+    }
+    void load()
+    return () => controller.abort()
+  }, [priceRequest])
   const [billing, setBilling] = useState<'monthly' | 'yearly'>('monthly')
 
   useEffect(() => {
@@ -68,128 +75,41 @@ export function PricingSection() {
       .catch(() => {})
   }, [])
 
-  function getPrice(tier: TierData) {
-    if (tier.priceMonthly === 0) return 0
-    if (billing === 'yearly') return Math.round((tier.priceYearly / 12) * 100) / 100
-    return tier.priceMonthly
+  function annualText(plan:'pro'|'team'|'team-max') {
+    if (billing!=='yearly'||!billingPrices) return '\u00a0'
+    const month=billingPrices[`${plan}-monthly`],year=billingPrices[`${plan}-yearly`]
+    if (!month || !year) return 'Price unavailable'
+    const saved=annualSavings(month,year)
+    return `Billed annually (${formatBillingPrice(year,'en')}/yr)${saved>0?` · Save ${saved}%`:''}`
   }
 
-  function formatPrice(price: number) {
-    return Number.isInteger(price) ? `$${price}` : `$${price.toFixed(2)}`
-  }
-
-  return (
-    <div>
-      {/* Billing toggle */}
-      <div className="flex items-center justify-center gap-1 mb-10">
-        <div className="inline-flex rounded-full border border-[#1a3a5c] bg-[#102544] p-1">
-          <button
-            onClick={() => setBilling('monthly')}
-            className={`px-4 py-1.5 rounded-full text-sm font-medium transition-colors ${
-              billing === 'monthly' ? 'bg-white/10 text-white' : 'text-[#C7D2FE]/50 hover:text-[#C7D2FE]'
-            }`}
-          >
-            Monthly
-          </button>
-          <button
-            onClick={() => setBilling('yearly')}
-            className={`px-4 py-1.5 rounded-full text-sm font-medium transition-colors flex items-center gap-2 ${
-              billing === 'yearly' ? 'bg-white/10 text-white' : 'text-[#C7D2FE]/50 hover:text-[#C7D2FE]'
-            }`}
-          >
-            Yearly
-            <span className="text-xs bg-[#F59E0B]/20 text-[#F59E0B] px-2 py-0.5 rounded-full font-semibold">
-              Save 40%
-            </span>
-          </button>
-        </div>
-      </div>
-
-      <motion.div
-        initial="hidden"
-        whileInView="visible"
-        viewport={{ once: true, margin: '-80px' }}
-        variants={stagger}
-        className="grid md:grid-cols-3 gap-6"
-      >
-        {/* Free */}
-        <motion.div variants={fadeIn} className="rounded-2xl border border-[#1a3a5c] bg-[#102544] p-6">
-          <p className="text-sm font-medium text-[#C7D2FE]/70 mb-1">Free</p>
-          <div className="flex items-baseline gap-1 mb-1">
-            <span className="text-4xl font-bold text-white">{formatPrice(getPrice(tiers.free))}</span>
-            <span className="text-sm text-[#C7D2FE]/50">/mo</span>
-          </div>
-          <p className="text-xs text-[#C7D2FE]/40 mb-6 h-4">Free forever</p>
-          <div className="space-y-3 mb-8">
-            {tiers.free.features.map((key) => (
-              <div key={key} className="flex items-center gap-2.5 text-sm text-[#C7D2FE]">
-                <Check className="h-4 w-4 text-[#C7D2FE]/50 shrink-0" />
-                {featureLabels[key] || key}
-              </div>
-            ))}
-          </div>
-          <Button
-            variant="outline"
-            className="w-full bg-transparent border-[#1a3a5c] text-[#C7D2FE] hover:bg-white/5 hover:text-white"
-            asChild
-          >
-            <Link href="/signup">Get started</Link>
-          </Button>
-        </motion.div>
-
-        {/* Pro */}
-        <motion.div variants={fadeIn} className="rounded-2xl border-2 border-[#F59E0B] bg-[#102544] p-6 relative">
-          <div className="absolute -top-3 left-6 bg-[#F59E0B] text-[#0B1E3A] text-xs font-semibold px-3 py-1 rounded-full">
-            Most popular
-          </div>
-          <p className="text-sm font-medium text-[#C7D2FE]/70 mb-1">Pro</p>
-          <div className="flex items-baseline gap-1 mb-1">
-            <span className="text-4xl font-bold text-white">{formatPrice(getPrice(tiers.pro))}</span>
-            <span className="text-sm text-[#C7D2FE]/50">/mo</span>
-          </div>
-          <p className="text-xs text-[#C7D2FE]/40 mb-6 h-4">
-            {billing === 'yearly' ? `Billed annually ($${tiers.pro.priceYearly}/yr)` : '\u00A0'}
-          </p>
-          <div className="space-y-3 mb-8">
-            {tiers.pro.features.map((key) => (
-              <div key={key} className="flex items-center gap-2.5 text-sm text-[#C7D2FE]">
-                <Check className="h-4 w-4 text-[#F59E0B] shrink-0" />
-                {featureLabels[key] || key}
-              </div>
-            ))}
-          </div>
-          <Button className="w-full bg-[#F59E0B] text-[#0B1E3A] hover:bg-[#F59E0B]/90 font-medium" asChild>
-            <Link href="/signup">Start free trial</Link>
-          </Button>
-        </motion.div>
-
-        {/* Business */}
-        <motion.div variants={fadeIn} className="rounded-2xl border border-[#1a3a5c] bg-[#102544] p-6">
-          <p className="text-sm font-medium text-[#C7D2FE]/70 mb-1">Business</p>
-          <div className="flex items-baseline gap-1 mb-1">
-            <span className="text-4xl font-bold text-white">{formatPrice(getPrice(tiers.team))}</span>
-            <span className="text-sm text-[#C7D2FE]/50">/mo</span>
-          </div>
-          <p className="text-xs text-[#C7D2FE]/40 mb-6 h-4">
-            {billing === 'yearly' ? `Billed annually ($${tiers.team.priceYearly}/yr)` : '\u00A0'}
-          </p>
-          <div className="space-y-3 mb-8">
-            {tiers.team.features.map((key) => (
-              <div key={key} className="flex items-center gap-2.5 text-sm text-[#C7D2FE]">
-                <Check className="h-4 w-4 text-[#F59E0B] shrink-0" />
-                {featureLabels[key] || key}
-              </div>
-            ))}
-          </div>
-          <Button
-            variant="outline"
-            className="w-full bg-transparent border-[#1a3a5c] text-[#C7D2FE] hover:bg-white/5 hover:text-white"
-            asChild
-          >
-            <Link href="/signup">Get started</Link>
-          </Button>
-        </motion.div>
-      </motion.div>
+  return <div className="public-pricing">
+    <div className="public-billing-toggle" role="group" aria-label="Billing interval">
+      <button type="button" aria-pressed={billing==='monthly'} onClick={()=>setBilling('monthly')}>Monthly</button>
+      <button type="button" aria-pressed={billing==='yearly'} onClick={()=>setBilling('yearly')}>Yearly</button>
     </div>
-  )
+    <div role="status" className="public-price-status">
+      {priceFailed && <>Paid plan prices are temporarily unavailable.{' '}
+        <button type="button" onClick={() => { setPriceFailed(false); setPriceRequest(value => value + 1) }}>Try again</button>
+      </>}
+    </div>
+    <div className={`public-price-grid ${billingPrices?.['team-max-monthly'] && billingPrices?.['team-max-yearly'] ? 'public-price-grid-four' : ''}`}>
+      {(['free','pro','team', ...(billingPrices?.['team-max-monthly'] && billingPrices?.['team-max-yearly'] ? ['team-max'] : [])] as ('free'|'pro'|'team'|'team-max')[]).map(plan=>{
+        const name=plan==='team-max'?'Business Max':plan==='team'?'Business Standard':plan==='pro'?'Pro':'Free'
+        const price=plan==='free' ? null : billingPrices?.[`${plan}-${billing}`]
+        const features=plan==='team-max'? tiers.team.features:tiers[plan].features
+        return <article className={`public-price-card ${plan==='pro'?'public-price-featured':''}`} key={plan}>
+          <div className="public-price-heading"><h3>{name}</h3>{plan==='pro'&&<span className="public-price-badge">RECOMMENDED</span>}</div>
+          <p className="public-price-intro">{plan==='free'?'Start with the essentials.':plan==='pro'?'For your everyday music business.':plan==='team-max'?'For ensembles of up to 10 people.':'For two people working together.'}</p>
+          <div className="public-price-amount">{plan === 'free' || price ? <>
+            <strong>{plan === 'free' ? '0' : formatBillingPrice(price!, 'en', billing === 'yearly' ? 12 : 1)}</strong><span>/mo</span>
+          </> : <span>{priceFailed ? 'Price unavailable' : 'Loading price…'}</span>}</div>
+          <p className="public-price-note">{plan==='free'?'Free forever':annualText(plan)}</p>
+          <div className="public-price-features">{features.map(key=><div key={key}><Check size={15}/><span>{featureLabels[key]||key}</span></div>)}</div>
+          {plan==='team-max' && <p className="public-price-note">Start with Business Standard and upgrade in plan settings.</p>}
+          <Link href="/signup" className={`landing-button ${plan==='pro'?'':'public-price-secondary'}`}>{plan==='pro'?'Start free trial':'Get started'}</Link>
+        </article>
+      })}
+    </div>
+  </div>
 }

@@ -9,14 +9,25 @@ type UpgradePromptType = 'invoice' | 'scan' | 'storage'
 
 interface UpgradePromptProps {
   type: UpgradePromptType
+  loading: boolean
+  loadError: boolean
+  onRetry: () => void
   current: number
   limit: number
   showTrial?: boolean
   onManualFallback?: () => void
 }
 
-export function UpgradePrompt({ type, current, limit, showTrial, onManualFallback }: UpgradePromptProps) {
+export function UpgradePrompt({ type, current, limit, loading, loadError, onRetry, showTrial, onManualFallback }: UpgradePromptProps) {
   const t = useTranslations('subscription')
+
+  if (loading) return <p role="status" className="text-sm text-muted-foreground">{t('planLoading')}</p>
+  if (loadError) return (
+    <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+      {t('planLoadFailed')}
+      <Button type="button" variant="outline" size="sm" onClick={onRetry}>{t('retryPlan')}</Button>
+    </div>
+  )
 
   const titles: Record<UpgradePromptType, string> = {
     invoice: t('invoiceLimitTitle', { current, limit }),

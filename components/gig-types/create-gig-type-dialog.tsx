@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useTranslations, useLocale } from 'next-intl'
 import { createClient } from '@/lib/supabase/client'
 import { readJsonSafe } from '@/lib/http'
@@ -17,6 +17,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Loader2, Languages } from 'lucide-react'
 import { toast } from 'sonner'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 
 type CreateGigTypeDialogProps = {
   open: boolean
@@ -35,34 +36,59 @@ export function CreateGigTypeDialog({ open, onOpenChange, onSuccess, onCreated }
     color: '#3b82f6',
   })
 
+  const initialForm = { name: '', name_en: '', vat_rate: '0', color: '#3b82f6' }
+  const dirty = JSON.stringify(formData) !== JSON.stringify(initialForm)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+  function requestClose(next: boolean) {
+    if (loading) return
+    if (!next && dirty) { setConfirmDiscard(true); return }
+    onOpenChange(next)
+  }
+  useEffect(() => {
+    if (!open || !dirty) return
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [open, dirty])
+
   const supabase = createClient()
   const t = useTranslations('gigTypes')
   const tc = useTranslations('common')
   const locale = useLocale()
+  const translationRequest = useRef(0)
+  useEffect(() => {
+    translationRequest.current += 1
+    setTranslating(false)
+    return () => { translationRequest.current += 1 }
+  }, [open])
 
   async function handleTranslate() {
     if (!formData.name.trim()) return
+    const source = formData.name, previousEnglish = formData.name_en
+    const request = ++translationRequest.current
     setTranslating(true)
     try {
       const res = await fetch('/api/translate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: formData.name, targetLang: 'en' }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: source, targetLang: 'en' }),
       })
       const data = await readJsonSafe<{ translation?: string }>(res)
-      if (data?.translation) {
-        setFormData((prev) => ({ ...prev, name_en: data.translation! }))
-      }
+      if (!res.ok || typeof data?.translation !== 'string' || !data.translation.trim()) throw new Error('Translation unavailable')
+      if (request !== translationRequest.current) return
+      setFormData(prev => prev.name === source && prev.name_en === previousEnglish
+        ? { ...prev, name_en: data.translation! } : prev)
     } catch {
-      // Silently fail — user can type manually
+      if (request === translationRequest.current) toast.error(t('translationError'))
+    } finally {
+      if (request === translationRequest.current) setTranslating(false)
     }
-    setTranslating(false)
   }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     setLoading(true)
 
+    try {
     const { data: created, error } = await supabase
       .from('gig_types')
       .insert([
@@ -79,7 +105,7 @@ export function CreateGigTypeDialog({ open, onOpenChange, onSuccess, onCreated }
 
     setLoading(false)
 
-    if (error) {
+    if (error || !created?.id) {
       console.error('Error creating gig type:', error)
       toast.error(t('createError'))
     } else {
@@ -94,11 +120,18 @@ export function CreateGigTypeDialog({ open, onOpenChange, onSuccess, onCreated }
       if (created) onCreated?.(created.id)
       onOpenChange(false)
     }
+    } catch {
+      toast.error(t('createError'))
+    } finally {
+      setLoading(false)
+    }
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[425px]">
+    <>
+    <ConfirmDialog open={confirmDiscard} onOpenChange={setConfirmDiscard} title={t('discardTitle')} description={t('discardDescription')} confirmLabel={t('discardChanges')} cancelLabel={t('keepEditing')} onConfirm={() => { setFormData(initialForm); setConfirmDiscard(false); onOpenChange(false) }} />
+    <Dialog open={open} onOpenChange={requestClose}>
+      <DialogContent className="sm:max-w-[425px] [&_input]:min-h-[44px] [&_button]:min-h-[44px] sm:[&_input]:min-h-8 sm:[&_button]:min-h-8">
         <form onSubmit={handleSubmit}>
           <DialogHeader>
             <DialogTitle>{t('newGigType')}</DialogTitle>
@@ -133,6 +166,7 @@ export function CreateGigTypeDialog({ open, onOpenChange, onSuccess, onCreated }
                     type="button"
                     variant="outline"
                     size="sm"
+                    aria-label={t('translateToEnglish')}
                     onClick={handleTranslate}
                     disabled={translating || !formData.name.trim()}
                     className="shrink-0"
@@ -177,7 +211,7 @@ export function CreateGigTypeDialog({ open, onOpenChange, onSuccess, onCreated }
           </div>
 
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={loading}>
+            <Button type="button" variant="outline" onClick={() => requestClose(false)} disabled={loading}>
               {tc('cancel')}
             </Button>
             <Button type="submit" disabled={loading}>
@@ -188,5 +222,6 @@ export function CreateGigTypeDialog({ open, onOpenChange, onSuccess, onCreated }
         </form>
       </DialogContent>
     </Dialog>
+    </>
   )
 }

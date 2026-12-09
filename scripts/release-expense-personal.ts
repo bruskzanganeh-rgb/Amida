@@ -1,0 +1,37 @@
+import fs from 'node:fs'
+import assert from 'node:assert/strict'
+import {chromium} from '@playwright/test'
+import {createServerClient} from '@supabase/ssr'
+async function main(){
+ const origin=process.argv.includes('--baseline')?'http://127.0.0.1:3103':'http://127.0.0.1:3102'
+ const stage=process.argv.includes('--baseline')?'baseline-filled':process.argv.includes('--filled')?'filled-after':process.argv.includes('--after')?'after':'before'
+ const config=JSON.parse(fs.readFileSync('.release-test/supabase/.env.local.status.json','utf8'))
+ const role=process.argv.find(a=>a.startsWith('--role='))?.split('=')[1] || 'free'
+ assert.ok(['free','owner','member'].includes(role))
+ const account=JSON.parse(fs.readFileSync('.release-test/supabase/.env.local.accounts.json','utf8'))[role]
+ assert.equal(config.API_URL,'http://127.0.0.1:58321')
+ const jar=new Map<string,string>()
+ const client=createServerClient(config.API_URL,config.ANON_KEY,{cookies:{getAll:()=>[...jar].map(([name,value])=>({name,value})),setAll:items=>items.forEach(c=>jar.set(c.name,c.value))}})
+ assert.ifError((await client.auth.signInWithPassword({email:account.email,password:account.password})).error)
+ const browser=await chromium.launch({headless:true})
+ try{
+  const context=await browser.newContext({reducedMotion:"reduce"})
+  await context.addCookies([...jar].map(([name,value])=>({name,value,url:origin,sameSite:'Lax' as const})))
+  const page=await context.newPage()
+  const evidence=[]
+  for(const [width,height] of [[390,844],[1440,1000]]){
+   await page.setViewportSize({width,height})
+   await page.goto(origin+'/dashboard',{waitUntil:'networkidle',timeout:60000})
+   await page.getByRole('button',{name:'Scan receipt',exact:true}).click()
+   await page.locator('#receipt-file').setInputFiles({name:'local-review.pdf',mimeType:'application/pdf',buffer:Buffer.from('%PDF-1.4\n%%EOF')})
+   await page.getByRole('button',{name:'Manual entry',exact:true}).click()
+   const dialog=page.getByRole('dialog')
+   await dialog.getByText('Paid with your own money and to be reimbursed by the business',{exact:true}).waitFor()
+   await page.screenshot({animations:'disabled',path:`../amida/review/implementation-expense-personal-${width}-20261204.png`})
+   evidence.push({width,correctReimbursementLabel:true})
+   await page.keyboard.press('Escape')
+  }
+  fs.writeFileSync('../amida/review/implementation-expense-personal-20261204.json',JSON.stringify({scope:'Manual form label check; local file selected but not scanned, uploaded or saved. Not D1.',cases:evidence},null,2))
+ }finally{await browser.close();await client.auth.signOut()}
+}
+main().catch(e=>{console.error(e.message);process.exitCode=1})

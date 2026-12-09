@@ -1,0 +1,32 @@
+[data-slot="tabs-list"] {
+  --tab-height: 36px;
+  max-width: 100%;
+  min-width: 0;
+  height: var(--tab-height);
+  padding-block: 0;
+  flex-shrink: 0;
+}
+[data-slot="tabs-list"] [role="tab"] {
+  height: 100%;
+}
+[data-slot="tabs-list"].amida-action-tabs + .amida-primary-create {
+  height: 36px;
+}
+@media (max-width: 767px) {
+  [data-slot="tabs-list"] {
+    --tab-height: 44px;
+  }
+  [data-slot="tabs-list"].amida-action-tabs {
+    flex: 1;
+    padding: 0;
+  }
+  [data-slot="tabs-list"].amida-action-tabs [role="tab"] {
+    flex: 1 0 auto;
+    padding-inline: var(--action-tab-padding-inline, 4px);
+  }
+  [data-slot="tabs-list"].amida-action-tabs + .amida-primary-create {
+    height: 44px;
+    min-width: 44px;
+    flex-shrink: 0;
+  }
+}

@@ -1,0 +1,18 @@
+[
+  {
+    "file": "AmidaArabic-Regular.ttf",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosansarabic/NotoSansArabic%5Bwdth,wght%5D.ttf",
+    "source_sha256": "63111b5b2e074dd48cc67692e0a2726d86ee94c1c37fe8598257b7b4e87e869e",
+    "file_sha256": "90020841eaa6b58834ac7e3a0c6b4c38b110bb80395cfb79a61c55ed373dab22",
+    "license": "OFL-Arabic.txt",
+    "processing": "fontTools.varLib.instancer.instantiateVariableFont: all axes at defaults, wght=400. No character subsetting. Bundled server-side only."
+  },
+  {
+    "file": "AmidaCJK-Regular.ttf",
+    "source_url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/Variable/TTF/NotoSansCJKjp-VF.ttf",
+    "source_sha256": "240c9b83bf7b386edbae39995ae7e068ed4583f484d92e4a74c34158b5f27b1a",
+    "file_sha256": "1b13610751e3acd9d274da68add15a5a8ac237e8405fd907ea3deb23d649a8fe",
+    "license": "OFL-CJK.txt",
+    "processing": "fontTools.varLib.instancer.instantiateVariableFont: all axes at defaults, wght=400. No character subsetting. Bundled server-side only."
+  }
+]

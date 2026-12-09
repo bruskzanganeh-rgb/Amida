@@ -88,6 +88,7 @@ function chainMock(data: unknown = null, error: unknown = null) {
   for (const m of methods) {
     chain[m] = vi.fn().mockReturnValue(chain)
   }
+  chain.maybeSingle = vi.fn().mockResolvedValue(result)
   chain.single = vi.fn().mockResolvedValue(result)
   chain.then = thenFn
   return chain
@@ -137,114 +138,32 @@ describe('POST /api/auth/setup', () => {
     expect(res.status).toBe(404)
   })
 
-  it('returns ok when already set up (idempotent)', async () => {
-    vi.mocked(authSetupSchema.safeParse).mockReturnValue({
-      success: true,
-      data: { user_id: 'u1', company_name: 'Test' },
-    } as never)
-
-    const ch = chainMock()
-    ch.eq.mockResolvedValue({ count: 1 })
-    const mockSb = {
-      auth: { admin: { getUserById: vi.fn().mockResolvedValue({ data: { user: { id: 'u1' } } }) } },
-      from: vi.fn().mockReturnValue(ch),
-    }
-    vi.mocked(createSupabaseClient).mockReturnValue(mockSb as never)
-
-    const { POST } = await import('@/app/api/auth/setup/route')
-    const req = new Request('http://localhost/api/auth/setup', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.ok).toBe(true)
-    expect(body.message).toBe('Already set up')
+  it.each([
+    {name:'already registered',created:false,invitation:null},
+    {name:'new registration',created:true,invitation:null},
+    {name:'invitation registration',created:true,invitation:'tok-123'},
+  ])('confirms $name only after the registration transaction',async({created,invitation})=>{
+    vi.mocked(authSetupSchema.safeParse).mockReturnValue({success:true,data:{user_id:'u1',company_name:'Test',invitation_token:invitation}} as never)
+    vi.mocked(createClient).mockResolvedValue(mockAuthClient(mockUser('u1')) as never)
+    const rpc=vi.fn().mockResolvedValue({data:{ok:true,created},error:null})
+    const service={auth:{admin:{getUserById:vi.fn().mockResolvedValue({data:{user:{id:'u1'}}})}},rpc}
+    vi.mocked(createSupabaseClient).mockReturnValue(service as never)
+    const {POST}=await import('@/app/api/auth/setup/route')
+    const response=await POST(new Request('http://localhost/api/auth/setup',{method:'POST',body:'{}'}))
+    expect(response.status).toBe(200);expect(await response.json()).toEqual({ok:true})
+    expect(rpc).toHaveBeenCalledWith('complete_registration',{p_user_id:'u1',p_company_name:'Test',p_invitation_code:null,p_invitation_token:invitation})
+    expect(rpc).toHaveBeenCalledTimes(1)
+  })
+  it('denies setup for an unrelated session before the registration transaction',async()=>{
+    vi.mocked(authSetupSchema.safeParse).mockReturnValue({success:true,data:{user_id:'u1'}} as never)
+    vi.mocked(createClient).mockResolvedValue(mockAuthClient(mockUser('someone-else')) as never)
+    const rpc=vi.fn()
+    vi.mocked(createSupabaseClient).mockReturnValue({auth:{admin:{getUserById:vi.fn().mockResolvedValue({data:{user:{id:'u1'}}})}},rpc} as never)
+    const {POST}=await import('@/app/api/auth/setup/route')
+    expect((await POST(new Request('http://localhost/api/auth/setup',{method:'POST',body:'{}'}))).status).toBe(403)
+    expect(rpc).not.toHaveBeenCalled()
   })
 
-  it('creates settings and subscription on normal signup', async () => {
-    vi.mocked(authSetupSchema.safeParse).mockReturnValue({
-      success: true,
-      data: { user_id: 'u1', company_name: 'Test' },
-    } as never)
-
-    const ch = chainMock()
-    // count check for settings
-    ch.eq.mockResolvedValueOnce({ count: 0 })
-    // insert settings
-    ch.insert.mockResolvedValueOnce({ error: null })
-    // insert subscription
-    ch.insert.mockResolvedValueOnce({ error: null })
-    // rpc calls
-    ch.rpc = vi.fn().mockResolvedValue({ error: null })
-
-    const mockSb = {
-      auth: { admin: { getUserById: vi.fn().mockResolvedValue({ data: { user: { id: 'u1' } } }) } },
-      from: vi.fn().mockReturnValue(ch),
-      rpc: vi.fn().mockResolvedValue({ error: null }),
-    }
-    vi.mocked(createSupabaseClient).mockReturnValue(mockSb as never)
-
-    const { POST } = await import('@/app/api/auth/setup/route')
-    const req = new Request('http://localhost/api/auth/setup', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.ok).toBe(true)
-  })
-
-  it('handles invitation_token flow', async () => {
-    vi.mocked(authSetupSchema.safeParse).mockReturnValue({
-      success: true,
-      data: { user_id: 'u1', company_name: 'Test', invitation_token: 'tok-123' },
-    } as never)
-
-    let callIdx = 0
-    const mockSb = {
-      auth: { admin: { getUserById: vi.fn().mockResolvedValue({ data: { user: { id: 'u1' } } }) } },
-      from: vi.fn().mockImplementation(() => {
-        callIdx++
-        if (callIdx === 1) {
-          // settings count check
-          const ch = chainMock()
-          ch.eq.mockResolvedValue({ count: 0 })
-          return ch
-        }
-        if (callIdx === 2) {
-          // settings insert
-          return { insert: vi.fn().mockResolvedValue({ error: null }) }
-        }
-        if (callIdx === 3) {
-          // invitation lookup
-          return chainMock({
-            id: 'inv-1',
-            company_id: 'c1',
-            used_by: null,
-            expires_at: new Date(Date.now() + 86400000).toISOString(),
-          })
-        }
-        // all other inserts/updates
-        const ch = chainMock()
-        ch.insert.mockResolvedValue({ error: null })
-        ch.update.mockReturnValue(ch)
-        ch.eq.mockResolvedValue({})
-        return ch
-      }),
-      rpc: vi.fn().mockResolvedValue({ error: null }),
-    }
-    vi.mocked(createSupabaseClient).mockReturnValue(mockSb as never)
-
-    const { POST } = await import('@/app/api/auth/setup/route')
-    const req = new Request('http://localhost/api/auth/setup', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.ok).toBe(true)
-  })
 })
 
 // ---------------------------------------------------------------------------
@@ -271,11 +190,7 @@ describe('POST /api/auth/setup-member', () => {
     const client = mockAuthClient()
     vi.mocked(createClient).mockResolvedValue(client as never)
 
-    const ch = chainMock()
-    ch.eq.mockResolvedValue({ error: null })
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(ch),
-    } as never)
+    vi.mocked(createAdminClient).mockReturnValue({rpc:vi.fn().mockResolvedValue({data:{ok:true},error:null})} as never)
 
     const { POST } = await import('@/app/api/auth/setup-member/route')
     const req = new Request('http://localhost/api/auth/setup-member', {
@@ -287,43 +202,14 @@ describe('POST /api/auth/setup-member', () => {
     expect(body.ok).toBe(true)
   })
 
-  it('falls back to upsert when update matches no rows', async () => {
-    const client = mockAuthClient()
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    let callCount = 0
-    const adminClient = {
-      from: vi.fn().mockImplementation(() => {
-        callCount++
-        if (callCount <= 1) {
-          // company_members update
-          const ch = chainMock()
-          ch.eq.mockResolvedValue({})
-          return ch
-        }
-        if (callCount === 2) {
-          // company_settings update - returns error
-          const ch = chainMock()
-          ch.eq.mockResolvedValue({ error: { message: 'no rows' } })
-          return ch
-        }
-        // company_settings upsert
-        const ch = chainMock()
-        ch.upsert.mockResolvedValue({ error: null })
-        return ch
-      }),
-    }
-    vi.mocked(createAdminClient).mockReturnValue(adminClient as never)
-
-    const { POST } = await import('@/app/api/auth/setup-member/route')
-    const req = new Request('http://localhost/api/auth/setup-member', {
-      method: 'POST',
-      body: JSON.stringify({ full_name: 'Test', phone: '123' }),
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.ok).toBe(true)
+  it('returns failure when atomic save is not confirmed', async () => {
+    vi.mocked(createClient).mockResolvedValue(mockAuthClient() as never)
+    vi.mocked(createAdminClient).mockReturnValue({rpc:vi.fn().mockResolvedValue({data:null,error:null})} as never)
+    const {POST}=await import('@/app/api/auth/setup-member/route')
+    const response=await POST(new Request('http://localhost/api/auth/setup-member',{method:'POST',body:'{}'}))
+    expect(response.status).toBe(500)
   })
+
 })
 
 // ---------------------------------------------------------------------------
@@ -511,6 +397,18 @@ describe('POST /api/invitations/create', () => {
     expect(res.status).toBe(403)
   })
 
+  it.each([null, '2000-01-01T00:00:00Z', 'invalid'])('rejects Apple invitation when verified access deadline is %s', async end => {
+    const client = mockAuthClient()
+    client.from.mockImplementation((table: string) => table === 'company_members'
+      ? chainMock({company_id:'c1',role:'owner'})
+      : chainMock({plan:'team',status:'active',payment_provider:'apple',current_period_end:end,admin_override:false}))
+    vi.mocked(createClient).mockResolvedValue(client as never)
+    const {POST}=await import('@/app/api/invitations/create/route')
+    const response=await POST(new Request('http://localhost/api/invitations/create',{method:'POST',body:'{}'}) as never)
+    expect(response.status).toBe(403)
+    expect(client.from).not.toHaveBeenCalledWith('company_invitations')
+  })
+
   it('creates invitation on happy path', async () => {
     const client = mockAuthClient()
     let callCount = 0
@@ -523,13 +421,7 @@ describe('POST /api/invitations/create', () => {
       return chainMock({ company_name: 'Test Co' })
     })
     vi.mocked(createClient).mockResolvedValue(client as never)
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          in: vi.fn().mockResolvedValue({ data: [] }),
-        }),
-      }),
-    } as never)
+    vi.mocked(createAdminClient).mockReturnValue({from:vi.fn().mockReturnValue(chainMock({token:'tok-abc'}))} as never)
 
     const { POST } = await import('@/app/api/invitations/create/route')
     const req = new Request('http://localhost/api/invitations/create', {
@@ -679,134 +571,34 @@ describe('POST /api/invitations/accept', () => {
     expect(res.status).toBe(400)
   })
 
-  it('returns 400 when user already in a company', async () => {
-    const client = mockAuthClient()
-    const ch = chainMock({ company_id: 'c1' })
-    client.from.mockReturnValue(ch)
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    const { POST } = await import('@/app/api/invitations/accept/route')
-    const req = new Request('http://localhost/api/invitations/accept', {
-      method: 'POST',
-      body: JSON.stringify({ token: 'tok' }),
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(400)
+  it.each([
+    {name:'existing membership',status:400,error:'Already a member of a company'},
+    {name:'invalid invitation',status:404,error:'Invalid invitation'},
+    {name:'expired invitation',status:410,error:'Invitation expired'},
+    {name:'email mismatch',status:403,error:'Invitation is for a different email'},
+  ])('preserves transaction rejection for $name',async({status,error})=>{
+    const rpc=vi.fn().mockResolvedValue({data:{status,error},error:null})
+    vi.mocked(createClient).mockResolvedValue({...mockAuthClient(),rpc} as never)
+    const {POST}=await import('@/app/api/invitations/accept/route')
+    const response=await POST(new Request('http://localhost/api/invitations/accept',{method:'POST',body:JSON.stringify({token:'test-token',user_id:'untrusted'})}))
+    expect(response.status).toBe(status);expect(await response.json()).toEqual({error})
+    expect(rpc).toHaveBeenCalledWith('accept_company_invitation',{invitation_token:'test-token'})
+    expect(createAdminClient).not.toHaveBeenCalled()
+  })
+  it('returns company identity from the confirmed acceptance transaction',async()=>{
+    const rpc=vi.fn().mockResolvedValue({data:{status:200,success:true,company_name:'Test AB',company_id:'c1'},error:null})
+    vi.mocked(createClient).mockResolvedValue({...mockAuthClient(),rpc} as never)
+    const {POST}=await import('@/app/api/invitations/accept/route')
+    const response=await POST(new Request('http://localhost/api/invitations/accept',{method:'POST',body:'{"token":"valid-token"}'}))
+    expect(response.status).toBe(200);expect(await response.json()).toEqual({success:true,company_name:'Test AB',company_id:'c1'})
+  })
+  it.each([null,[],{success:true}])('does not confirm malformed acceptance response %j',async(data)=>{
+    vi.mocked(createClient).mockResolvedValue({...mockAuthClient(),rpc:vi.fn().mockResolvedValue({data,error:null})} as never)
+    const {POST}=await import('@/app/api/invitations/accept/route')
+    const response=await POST(new Request('http://localhost/api/invitations/accept',{method:'POST',body:'{"token":"valid-token"}'}))
+    expect(response.status).toBe(500)
   })
 
-  it('returns 404 for invalid invitation', async () => {
-    const client = mockAuthClient()
-    client.from.mockReturnValue(chainMock(null)) // no existing membership
-    vi.mocked(createClient).mockResolvedValue(client as never)
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(chainMock(null, { message: 'not found' })),
-    } as never)
-
-    const { POST } = await import('@/app/api/invitations/accept/route')
-    const req = new Request('http://localhost/api/invitations/accept', {
-      method: 'POST',
-      body: JSON.stringify({ token: 'bad-tok' }),
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(404)
-  })
-
-  it('returns 410 for expired invitation', async () => {
-    const client = mockAuthClient()
-    client.from.mockReturnValue(chainMock(null)) // no existing membership
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(
-        chainMock({
-          id: 'inv-1',
-          company_id: 'c1',
-          invited_email: null,
-          used_by: null,
-          expires_at: '2020-01-01T00:00:00Z',
-        }),
-      ),
-    } as never)
-
-    const { POST } = await import('@/app/api/invitations/accept/route')
-    const req = new Request('http://localhost/api/invitations/accept', {
-      method: 'POST',
-      body: JSON.stringify({ token: 'expired-tok' }),
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(410)
-  })
-
-  it('returns 403 when email does not match', async () => {
-    const client = mockAuthClient(mockUser('user-1', 'wrong@test.com'))
-    client.from.mockReturnValue(chainMock(null))
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    vi.mocked(createAdminClient).mockReturnValue({
-      from: vi.fn().mockReturnValue(
-        chainMock({
-          id: 'inv-1',
-          company_id: 'c1',
-          invited_email: 'correct@test.com',
-          used_by: null,
-          expires_at: null,
-        }),
-      ),
-    } as never)
-
-    const { POST } = await import('@/app/api/invitations/accept/route')
-    const req = new Request('http://localhost/api/invitations/accept', {
-      method: 'POST',
-      body: JSON.stringify({ token: 'tok' }),
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(403)
-  })
-
-  it('accepts invitation on happy path', async () => {
-    const client = mockAuthClient()
-    client.from.mockReturnValue(chainMock(null)) // no existing membership
-    vi.mocked(createClient).mockResolvedValue(client as never)
-
-    let callCount = 0
-    const adminClient = {
-      from: vi.fn().mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return chainMock({
-            id: 'inv-1',
-            company_id: 'c1',
-            invited_email: null,
-            used_by: null,
-            expires_at: null,
-          })
-        }
-        if (callCount === 2) {
-          // insert member
-          return { insert: vi.fn().mockResolvedValue({ error: null }) }
-        }
-        if (callCount === 3) {
-          // update invitation
-          const ch = chainMock()
-          ch.eq.mockResolvedValue({})
-          return ch
-        }
-        // company lookup
-        return chainMock({ company_name: 'Test AB' })
-      }),
-    }
-    vi.mocked(createAdminClient).mockReturnValue(adminClient as never)
-
-    const { POST } = await import('@/app/api/invitations/accept/route')
-    const req = new Request('http://localhost/api/invitations/accept', {
-      method: 'POST',
-      body: JSON.stringify({ token: 'valid-tok' }),
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.success).toBe(true)
-    expect(body.company_name).toBe('Test AB')
-  })
 })
 
 // ---------------------------------------------------------------------------

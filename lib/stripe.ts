@@ -1,3 +1,4 @@
+import { subscriptionPlan } from '@/lib/stripe-prices'
 import Stripe from 'stripe'
 
 let _stripe: Stripe | null = null
@@ -12,12 +13,7 @@ export function getStripe(): Stripe {
 }
 
 export function getPlanFromPriceId(priceId: string | undefined | null): 'pro' | 'team' {
-  if (!priceId) return 'pro'
-  const teamPriceIds = [
-    process.env.STRIPE_TEAM_MONTHLY_PRICE_ID,
-    process.env.STRIPE_TEAM_YEARLY_PRICE_ID,
-    process.env.NEXT_PUBLIC_STRIPE_TEAM_MONTHLY_PRICE_ID,
-    process.env.NEXT_PUBLIC_STRIPE_TEAM_YEARLY_PRICE_ID,
-  ].filter(Boolean)
-  return teamPriceIds.includes(priceId) ? 'team' : 'pro'
+  const plan = priceId ? subscriptionPlan(priceId) : null
+  if (!plan) throw new Error('Unrecognized Stripe price')
+  return plan
 }

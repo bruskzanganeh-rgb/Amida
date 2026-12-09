@@ -1,13 +1,13 @@
 'use client'
 
-import { useState, useCallback, useRef, useEffect } from 'react'
+import { useState, useCallback, useEffect } from 'react'
 import { useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent } from '@/components/ui/card'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { Eye, Download, Trash2, Loader2, FolderOpen, Search } from 'lucide-react'
+import { Eye, Download, Trash2, FolderOpen, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -16,9 +16,9 @@ import { format } from 'date-fns'
 import { useDateLocale } from '@/lib/hooks/use-date-locale'
 import {
   type CompanyDocument,
-  type DocumentCategory,
   DOCUMENT_CATEGORIES,
   deleteCompanyDocument,
+  DocumentDeleteError,
   getCompanyDocuments,
   getDocumentSignedUrl,
 } from '@/lib/supabase/document-storage'
@@ -39,6 +39,7 @@ export default function DocumentsTab() {
   const dateLocale = useDateLocale()
   const [documents, setDocuments] = useState<CompanyDocument[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(false)
   const [categoryFilter, setCategoryFilter] = useState<string>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<CompanyDocument | null>(null)
@@ -46,14 +47,15 @@ export default function DocumentsTab() {
   const fetchDocuments = useCallback(async () => {
     try {
       setLoading(true)
+      setLoadError(false)
       const docs = await getCompanyDocuments()
       setDocuments(docs)
     } catch {
-      toast.error(t('fetchError'))
+      setLoadError(true)
     } finally {
       setLoading(false)
     }
-  }, [t])
+  }, [])
 
   useEffect(() => {
     fetchDocuments()
@@ -62,32 +64,45 @@ export default function DocumentsTab() {
   async function handleDelete() {
     if (!deleteTarget) return
     try {
-      await deleteCompanyDocument(deleteTarget.id, deleteTarget.file_path)
+      await deleteCompanyDocument(deleteTarget.id)
       toast.success(t('deleteSuccess'))
       setDeleteTarget(null)
       fetchDocuments()
-    } catch {
-      toast.error(t('deleteError'))
+    } catch (error) {
+      toast.error(t(error instanceof DocumentDeleteError && error.stage === 'record' ? 'deleteRecordError' : 'deleteError'))
     }
   }
 
   async function handlePreview(doc: CompanyDocument) {
-    const url = await getDocumentSignedUrl(doc.file_path)
-    if (url) {
-      window.open(url, '_blank')
-    } else {
+    // Open during the click, before the signed-URL request, so mobile browsers
+    // do not reject the preview as an unsolicited popup after awaiting.
+    const preview = window.open('about:blank', '_blank')
+    if (!preview) {
+      toast.error(t('previewError'))
+      return
+    }
+    preview.opener = null
+    try {
+      const url = await getDocumentSignedUrl(doc.file_path)
+      if (!url) throw new Error('No preview URL')
+      if (!preview.closed) preview.location.replace(url)
+    } catch {
+      preview.close()
       toast.error(t('previewError'))
     }
   }
 
   async function handleDownload(doc: CompanyDocument) {
-    const url = await getDocumentSignedUrl(doc.file_path)
-    if (url) {
+    try {
+      // Storage supplies Content-Disposition, including for cross-origin URLs
+      // where the browser ignores the anchor's download attribute.
+      const url = await getDocumentSignedUrl(doc.file_path, doc.file_name)
+      if (!url) throw new Error('No download URL')
       const a = document.createElement('a')
       a.href = url
       a.download = doc.file_name
       a.click()
-    } else {
+    } catch {
       toast.error(t('downloadError'))
     }
   }
@@ -106,12 +121,21 @@ export default function DocumentsTab() {
     return <TableSkeleton rows={5} columns={5} />
   }
 
+  if (loadError) {
+    return (
+      <Card><CardContent className="space-y-3 py-6" role="alert">
+        <p>{t('fetchError')}</p>
+        <Button variant="outline" onClick={fetchDocuments}>{t('retryLoad')}</Button>
+      </CardContent></Card>
+    )
+  }
+
   return (
     <div className="space-y-4">
       {/* Filters */}
       <div className="flex items-center gap-2 flex-wrap">
         <Select value={categoryFilter} onValueChange={setCategoryFilter}>
-          <SelectTrigger className="w-48">
+          <SelectTrigger className="w-full sm:w-48">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -123,25 +147,23 @@ export default function DocumentsTab() {
             ))}
           </SelectContent>
         </Select>
-        <div className="flex-1" />
-        <div className="relative">
+        <div className="hidden sm:block flex-1" />
+        <div className="relative w-full sm:w-auto">
           <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
           <Input
             placeholder={t('search')}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="pl-9 w-48"
+            className="pl-9 w-full sm:w-48"
           />
         </div>
       </div>
 
       {/* Summary */}
       <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm font-medium text-muted-foreground">{t('totalDocuments')}</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <p className="text-2xl font-bold">{documents.length}</p>
+        <CardContent className="flex items-center justify-between py-3">
+          <span className="text-sm text-muted-foreground">{t('totalDocuments')}</span>
+          <span className="font-semibold tabular-nums">{documents.length}</span>
         </CardContent>
       </Card>
 
@@ -161,6 +183,28 @@ export default function DocumentsTab() {
               <p className="text-muted-foreground">{t('noDocuments')}</p>
             </div>
           ) : (
+            <>
+            <div className="divide-y md:hidden">
+              {filtered.map((doc) => (
+                <article key={doc.id} className="p-4 space-y-2">
+                  <button type="button" className="block w-full text-left font-medium break-words hover:underline" onClick={() => handlePreview(doc)}>
+                    {doc.file_name}
+                  </button>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <span>{doc.document_date ? format(new Date(doc.document_date), 'PPP', { locale: dateLocale }) : '-'}</span>
+                    <span>· {formatFileSize(doc.file_size)}</span>
+                    <Badge variant="secondary" className={CATEGORY_COLORS[doc.category] || CATEGORY_COLORS.other}>{t(`categories.${doc.category}`)}</Badge>
+                  </div>
+                  {doc.description && <p className="text-sm text-muted-foreground break-words">{doc.description}</p>}
+                  <div className="flex items-center gap-2">
+                    <Button variant="outline" size="sm" className="min-h-11" onClick={() => handlePreview(doc)}><Eye className="h-4 w-4 mr-2" />{t('preview')}</Button>
+                    <Button variant="ghost" size="icon" className="h-11 w-11" aria-label={tc('download')} title={tc('download')} onClick={() => handleDownload(doc)}><Download className="h-4 w-4" /></Button>
+                    <Button variant="ghost" size="icon" className="h-11 w-11 ml-auto" aria-label={tc('delete')} title={tc('delete')} onClick={() => setDeleteTarget(doc)}><Trash2 className="h-4 w-4 text-destructive" /></Button>
+                  </div>
+                </article>
+              ))}
+            </div>
+            <div className="hidden md:block">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -220,6 +264,8 @@ export default function DocumentsTab() {
                 ))}
               </TableBody>
             </Table>
+            </div>
+            </>
           )}
         </CardContent>
       </Card>

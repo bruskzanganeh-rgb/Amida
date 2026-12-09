@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, useMemo, useCallback } from 'react'
 import { useTranslations } from 'next-intl'
+import { useSearchParams, useRouter } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import useSWR from 'swr'
 import { createClient } from '@/lib/supabase/client'
@@ -78,7 +79,7 @@ export default function GigsPage() {
   const tTeam = useTranslations('team')
   const dateLocale = useDateLocale()
   const formatLocale = useFormatLocale()
-  const { company, members, allMembers } = useCompany()
+  const { company, members, allMembers, userId: companyUserId, companyId } = useCompany()
   const { symbol: baseCurrencySymbol } = useBaseCurrency()
   const gigFilter = useGigFilter()
   const isSharedMode = company?.gig_visibility === 'shared' && members.length > 1
@@ -114,7 +115,7 @@ export default function GigsPage() {
   const [confirmDeclineGig, setConfirmDeclineGig] = useState<string | null>(null)
   const [confirmBatchComplete, setConfirmBatchComplete] = useState(false)
   const [gigExpenses, setGigExpenses] = useState<GigExpense[]>([])
-  const [showScrollHint, setShowScrollHint] = useState(true)
+  const [showScrollHint, setShowScrollHint] = useState(false)
   const [currentUserId, setCurrentUserId] = useState<string>('')
   const [panelCanScrollUp, setPanelCanScrollUp] = useState(false)
   const [panelCanScrollDown, setPanelCanScrollDown] = useState(false)
@@ -169,7 +170,8 @@ export default function GigsPage() {
     })
   }, [supabase.auth])
 
-  function getMemberLabel(userId: string): string {
+  function getMemberLabel(userId: string | null): string {
+    if (!userId) return tTeam('formerMember')
     if (userId === currentUserId) return tTeam('me')
     const member = allMembers.find((m) => m.user_id === userId)
     if (member?.full_name) return member.full_name.split(' ')[0]
@@ -271,6 +273,31 @@ export default function GigsPage() {
       loadGigs()
     }
   }
+
+  const editParams = useSearchParams()
+  const requestedEdit = editParams.get('edit')
+  const returnToStatistics = editParams.get('from') === 'statistics'
+  const navigation = useRouter()
+  const [editReturnsToStatistics, setEditReturnsToStatistics] = useState(false)
+  useEffect(() => {
+    if (!requestedEdit || !companyUserId || !companyId) return
+    let active = true
+    void (async () => {
+      const { data, error } = await supabase.from('gigs')
+        .select('*, client:clients(name, payment_terms), gig_type:gig_types(name, vat_rate, color), position:positions(name), gig_dates(date, schedule_text, sessions, venue)')
+        .eq('id', requestedEdit).eq('company_id', companyId).single()
+      if (!active) return
+      if (error || !data) {
+        toast.error(t('linkedGigUnavailable'))
+        navigation.replace(returnToStatistics ? '/finance?tab=analytics' : '/gigs', { scroll: false })
+        return
+      }
+      setEditReturnsToStatistics(returnToStatistics)
+      setEditingGig(data as unknown as Gig)
+      navigation.replace('/gigs', { scroll: false })
+    })()
+    return () => { active = false }
+  }, [requestedEdit, companyUserId, companyId, returnToStatistics, navigation, supabase, t])
 
   async function openEditById(gigId: string) {
     const { data, error } = await supabase
@@ -449,6 +476,19 @@ export default function GigsPage() {
     estimateSize: () => 65,
     overscan: 5,
   })
+
+  // Show the scroll cue only when the active list actually extends below its viewport.
+  useEffect(() => {
+    const element = ({ upcoming: upcomingScrollRef, history: historyScrollRef,
+      declined: declinedScrollRef, cancelled: cancelledScrollRef }[activeTab])?.current
+    if (!element) { setShowScrollHint(false); return }
+    const update = () => setShowScrollHint(element.scrollHeight - element.scrollTop - element.clientHeight > 50)
+    const observer = new ResizeObserver(update)
+    observer.observe(element)
+    if (element.firstElementChild) observer.observe(element.firstElementChild)
+    update()
+    return () => observer.disconnect()
+  }, [activeTab, sortedUpcoming.length, sortedHistory.length, sortedDeclined.length, sortedCancelled.length, loading])
 
   // Re-measure virtualizers when tab changes (scroll container may have been hidden)
   useEffect(() => {
@@ -674,7 +714,7 @@ export default function GigsPage() {
               className="lg:flex-1 lg:min-h-0 lg:flex lg:flex-col"
             >
               <div className="flex items-center justify-between gap-2">
-                <TabsList>
+                <TabsList className="amida-action-tabs">
                   <TabsTrigger value="upcoming" className="gap-1.5">
                     <Calendar className="h-4 w-4 shrink-0 hidden sm:block" />
                     {t('upcoming')} ({sortedUpcoming.length})
@@ -695,7 +735,7 @@ export default function GigsPage() {
                 <Button
                   onClick={() => setShowCreateDialog(true)}
                   size="sm"
-                  className="shrink-0"
+                  className="shrink-0 amida-primary-create"
                   aria-label={t('newGig')}
                 >
                   <Plus className="h-4 w-4 sm:mr-2" />
@@ -705,7 +745,7 @@ export default function GigsPage() {
 
               {/* Upcoming */}
               <TabsContent value="upcoming" className="mt-4 lg:flex-1 lg:min-h-0 lg:flex lg:flex-col">
-                <Card className="lg:flex-1 lg:min-h-0 lg:flex lg:flex-col">
+                <Card className="lg:min-h-0 lg:max-h-full lg:flex lg:flex-col">
                   <CardHeader>
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-3">
@@ -1081,7 +1121,7 @@ export default function GigsPage() {
 
               {/* History */}
               <TabsContent value="history" className="mt-4 lg:flex-1 lg:min-h-0 lg:flex lg:flex-col">
-                <Card className="lg:flex-1 lg:min-h-0 lg:flex lg:flex-col">
+                <Card className="lg:min-h-0 lg:max-h-full lg:flex lg:flex-col">
                   <CardHeader>
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-3">
@@ -1517,7 +1557,14 @@ export default function GigsPage() {
             <GigDialog
               gig={editingGig}
               open={editingGig !== null}
-              onOpenChange={(open) => !open && setEditingGig(null)}
+              onOpenChange={(open) => {
+                if (open) return
+                setEditingGig(null)
+                if (editReturnsToStatistics) {
+                  setEditReturnsToStatistics(false)
+                  navigation.push('/finance?tab=analytics')
+                }
+              }}
               onSuccess={() => {
                 loadGigs()
                 // Update selectedGig if it was being edited

@@ -1,0 +1,22 @@
+BEGIN;
+DO $$ DECLARE uid uuid:=gen_random_uuid(); result jsonb; token uuid; replacement uuid; i smallint; BEGIN
+ INSERT INTO auth.users(id,email) VALUES(uid,'deletion-progress-'||uid||'@example.invalid');
+ PERFORM set_config('request.jwt.claim.role','authenticated',true);
+ BEGIN PERFORM public.claim_account_deletion(uid); RAISE EXCEPTION 'Non-server claim accepted'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ PERFORM set_config('request.jwt.claim.role','service_role',true);
+ result:=public.claim_account_deletion(uid);token:=(result->>'lease_token')::uuid;
+ IF token IS NULL OR (result->>'step')::int<>0 THEN RAISE EXCEPTION 'Initial claim failed'; END IF;
+ IF (public.claim_account_deletion(uid)->>'busy')::boolean IS DISTINCT FROM true THEN RAISE EXCEPTION 'Concurrent claim accepted'; END IF;
+ BEGIN PERFORM public.advance_account_deletion(uid,token,1::smallint); RAISE EXCEPTION 'Skipped step accepted'; EXCEPTION WHEN serialization_failure THEN NULL; END;
+ PERFORM public.account_deletion_files(uid,token,'[]'::jsonb);
+ PERFORM public.advance_account_deletion(uid,token,0::smallint);
+ UPDATE public.account_deletion_progress SET lease_until=now()-interval '1 minute' WHERE user_id=uid;
+ result:=public.claim_account_deletion(uid);replacement:=(result->>'lease_token')::uuid;
+ IF replacement=token OR (result->>'step')::int<>1 THEN RAISE EXCEPTION 'Retry did not resume'; END IF;
+ BEGIN PERFORM public.advance_account_deletion(uid,token,1::smallint); RAISE EXCEPTION 'Stale worker accepted'; EXCEPTION WHEN serialization_failure THEN NULL; END;
+ FOR i IN 1..3 LOOP PERFORM public.advance_account_deletion(uid,replacement,i::smallint); END LOOP;
+ DELETE FROM auth.users WHERE id=uid;
+ IF (public.claim_account_deletion(uid)->>'completed')::boolean IS DISTINCT FROM true THEN RAISE EXCEPTION 'Completion lost after auth deletion'; END IF;
+ IF has_table_privilege('authenticated','public.account_deletion_progress','SELECT') OR has_function_privilege('authenticated','public.claim_account_deletion(uuid)','EXECUTE') THEN RAISE EXCEPTION 'User access exposed'; END IF;
+END $$;
+ROLLBACK;

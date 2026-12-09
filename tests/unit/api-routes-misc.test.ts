@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 // ---------------------------------------------------------------------------
 // Mocks — must be declared before imports
@@ -72,6 +72,10 @@ import { generateInvoicePdf } from '@/lib/pdf/generator'
 import { getStripe } from '@/lib/stripe'
 import { createServerClient as createSupabaseSsr } from '@supabase/ssr'
 import { NextRequest } from 'next/server'
+
+beforeEach(() => {
+  vi.mocked(createAdminClient).mockReturnValue({ from: vi.fn().mockReturnValue(chainMock({id:'saved',plan:'pro',status:'active'})) } as never)
+})
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -547,6 +551,20 @@ describe('GET /api/invoices/[id]/pdf', () => {
     expect(res.status).toBe(500)
   })
 
+  it('returns a retryable error when the invoice lines cannot be read', async () => {
+    const client = mockAuthClient()
+    client.from
+      .mockReturnValueOnce(chainMock({ invoice_number: '1001' }))
+      .mockReturnValueOnce(chainMock({ company_id: 'comp-1' }))
+      .mockReturnValueOnce(chainMock({ company_name: 'Test' }))
+      .mockReturnValueOnce(chainMock(null, { message: 'Temporary read failure' }))
+    vi.mocked(createClient).mockResolvedValue(client as never)
+    const { GET } = await import('@/app/api/invoices/[id]/pdf/route')
+    const response = await GET(makeRequest('http://localhost/api/invoices/abc/pdf'), makeParams('abc'))
+    expect(response.status).toBe(503)
+    expect(generateInvoicePdf).not.toHaveBeenCalled()
+  })
+
   it('generates PDF on happy path', async () => {
     const client = mockAuthClient()
     const invoiceData = {
@@ -610,7 +628,6 @@ describe('GET /api/invoices/[id]/pdf', () => {
       .mockReturnValueOnce(memCh) // company_members
       .mockReturnValueOnce(compCh) // companies
       .mockReturnValueOnce(linesCh) // invoice_lines
-      .mockReturnValueOnce(subCh) // subscriptions
       .mockReturnValueOnce(brandCh) // platform_config
     vi.mocked(createClient).mockResolvedValue(client as never)
 
@@ -631,6 +648,8 @@ describe('GET /api/invoices/[id]/pdf', () => {
 // ---------------------------------------------------------------------------
 
 describe('GET /api/invoices/[id]/original-pdf', () => {
+  beforeEach(() => vi.stubEnv('NEXT_PUBLIC_SUPABASE_URL', 'https://proj.supabase.co'))
+  afterEach(() => vi.unstubAllEnvs())
   beforeEach(() => vi.clearAllMocks())
 
   it('returns 401 when not authenticated', async () => {
@@ -674,12 +693,12 @@ describe('GET /api/invoices/[id]/original-pdf', () => {
   it('returns signed URL on happy path', async () => {
     const client = mockAuthClient()
     const ch = chainMock(
-      { original_pdf_url: 'https://proj.supabase.co/storage/v1/object/public/expenses/invoices/abc/original.pdf' },
+      { original_pdf_url: 'https://proj.supabase.co/storage/v1/object/public/expenses/invoices/originals/abc/original.pdf' },
       null,
     )
     ch.single = vi.fn().mockResolvedValue({
       data: {
-        original_pdf_url: 'https://proj.supabase.co/storage/v1/object/public/expenses/invoices/abc/original.pdf',
+        original_pdf_url: 'https://proj.supabase.co/storage/v1/object/public/expenses/invoices/originals/abc/original.pdf',
       },
       error: null,
     })
@@ -703,11 +722,16 @@ describe('GET /api/invoices/[id]/original-pdf', () => {
     expect(body.expiresAt).toBeDefined()
   })
 
-  it('returns 400 when file path cannot be extracted', async () => {
+  it.each([
+    'invalid-url',
+    'invoices/originals/another/test.pdf',
+    'https://other.example/storage/v1/object/public/expenses/invoices/2026/test.pdf',
+    'https://proj.supabase.co/storage/v1/object/public/expenses/receipts/2026/test.pdf',
+  ])('returns 400 for an unsupported original PDF reference: %s', async reference => {
     const client = mockAuthClient()
-    const ch = chainMock({ original_pdf_url: 'invalid-url' }, null)
+    const ch = chainMock({ original_pdf_url: reference }, null)
     ch.single = vi.fn().mockResolvedValue({
-      data: { original_pdf_url: 'invalid-url' },
+      data: { original_pdf_url: reference },
       error: null,
     })
     client.from.mockReturnValue(ch)
@@ -719,15 +743,34 @@ describe('GET /api/invoices/[id]/original-pdf', () => {
     expect(res.status).toBe(400)
   })
 
+  it.each([true, false])('opens an older original only after independent verification (%s)', async verified => {
+    const client = mockAuthClient()
+    const path = 'invoices/2025/test.pdf'
+    const ch = chainMock()
+    ch.single = vi.fn().mockResolvedValue({ data: { original_pdf_url: path }, error: null })
+    client.from.mockReturnValue(ch)
+    const rpc = vi.fn().mockResolvedValue({ data: verified ? 'a'.repeat(64) : null, error: null })
+    vi.mocked(createClient).mockResolvedValue({ ...client, rpc } as never)
+    const admin = mockAdminClient()
+    const sign = vi.fn().mockResolvedValue({ data: { signedUrl: 'https://signed.example.com/test.pdf' } })
+    admin.storage.from.mockReturnValue({ createSignedUrl: sign } as never)
+    vi.mocked(createAdminClient).mockReturnValue(admin as never)
+    const { GET } = await import('@/app/api/invoices/[id]/original-pdf/route')
+    const result = await GET(makeRequest('http://localhost/api/invoices/abc/original-pdf'), makeParams('abc'))
+    expect(rpc).toHaveBeenCalledWith('legacy_original_digest', { p_invoice: 'abc', p_path: path })
+    expect(result.status).toBe(verified ? 200 : 409)
+    expect(sign).not.toHaveBeenCalled()
+  })
+
   it('returns 500 when signed URL creation fails', async () => {
     const client = mockAuthClient()
     const ch = chainMock(
-      { original_pdf_url: 'https://proj.supabase.co/storage/v1/object/public/expenses/invoices/abc/original.pdf' },
+      { original_pdf_url: 'https://proj.supabase.co/storage/v1/object/public/expenses/invoices/originals/abc/original.pdf' },
       null,
     )
     ch.single = vi.fn().mockResolvedValue({
       data: {
-        original_pdf_url: 'https://proj.supabase.co/storage/v1/object/public/expenses/invoices/abc/original.pdf',
+        original_pdf_url: 'https://proj.supabase.co/storage/v1/object/public/expenses/invoices/originals/abc/original.pdf',
       },
       error: null,
     })
@@ -755,6 +798,20 @@ describe('GET /api/invoices/[id]/original-pdf', () => {
 // ---------------------------------------------------------------------------
 
 describe('GET /api/invoices/[id]/sent-pdf', () => {
+  it('requires a sent archive belonging to the selected invoice', async () => {
+    const client = mockAuthClient()
+    const ch = chainMock()
+    ch.single = vi.fn().mockResolvedValue({ data: { pdf_url: 'invoices/another/sent.pdf' }, error: null })
+    client.from.mockReturnValue(ch)
+    vi.mocked(createClient).mockResolvedValue(client as never)
+    const admin = mockAdminClient()
+    vi.mocked(createAdminClient).mockReturnValue(admin as never)
+    const { GET } = await import('@/app/api/invoices/[id]/sent-pdf/route')
+    const response = await GET(makeRequest('http://localhost/api/invoices/abc/sent-pdf'), makeParams('abc'))
+    expect(response.status).toBe(404)
+    expect(admin.storage.from).not.toHaveBeenCalled()
+  })
+
   beforeEach(() => vi.clearAllMocks())
 
   it('returns 401 when not authenticated', async () => {
@@ -956,183 +1013,7 @@ describe('POST /api/translate', () => {
 // 7. iap/webhook POST
 // ---------------------------------------------------------------------------
 
-describe('POST /api/iap/webhook', () => {
-  beforeEach(() => vi.clearAllMocks())
-
-  function encodeJWS(payload: Record<string, unknown>): string {
-    const header = Buffer.from(JSON.stringify({ alg: 'ES256' })).toString('base64url')
-    const body = Buffer.from(JSON.stringify(payload)).toString('base64url')
-    return `${header}.${body}.fake-signature`
-  }
-
-  function encodeSignedPayload(notification: Record<string, unknown>): string {
-    return encodeJWS(notification)
-  }
-
-  it('returns 400 when signedPayload is missing', async () => {
-    const { POST } = await import('@/app/api/iap/webhook/route')
-    const req = new Request('http://localhost/api/iap/webhook', {
-      method: 'POST',
-      body: JSON.stringify({}),
-      headers: { 'Content-Type': 'application/json' },
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-  })
-
-  it('returns 400 for invalid JWS', async () => {
-    const { POST } = await import('@/app/api/iap/webhook/route')
-    const req = new Request('http://localhost/api/iap/webhook', {
-      method: 'POST',
-      body: JSON.stringify({ signedPayload: 'not-a-jws' }),
-      headers: { 'Content-Type': 'application/json' },
-    })
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-  })
-
-  it('handles DID_RENEW notification', async () => {
-    const admin = mockAdminClient()
-    const ch = chainMock(null, null)
-    admin.from.mockReturnValue(ch)
-    vi.mocked(createAdminClient).mockReturnValue(admin as never)
-
-    const transactionInfo = encodeJWS({
-      appAccountToken: 'user-1',
-      productId: 'amida_pro_monthly',
-      originalTransactionId: 'txn-123',
-      expiresDate: Date.now() + 30 * 24 * 60 * 60 * 1000,
-    })
-
-    const signedPayload = encodeSignedPayload({
-      notificationType: 'DID_RENEW',
-      data: { signedTransactionInfo: transactionInfo },
-    })
-
-    const { POST } = await import('@/app/api/iap/webhook/route')
-    const req = new Request('http://localhost/api/iap/webhook', {
-      method: 'POST',
-      body: JSON.stringify({ signedPayload }),
-      headers: { 'Content-Type': 'application/json' },
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.received).toBe(true)
-  })
-
-  it('handles EXPIRED notification', async () => {
-    const admin = mockAdminClient()
-    const ch = chainMock(null, null)
-    admin.from.mockReturnValue(ch)
-    vi.mocked(createAdminClient).mockReturnValue(admin as never)
-
-    const transactionInfo = encodeJWS({
-      appAccountToken: 'user-1',
-      productId: 'amida_pro_monthly',
-      originalTransactionId: 'txn-123',
-    })
-
-    const signedPayload = encodeSignedPayload({
-      notificationType: 'EXPIRED',
-      data: { signedTransactionInfo: transactionInfo },
-    })
-
-    const { POST } = await import('@/app/api/iap/webhook/route')
-    const req = new Request('http://localhost/api/iap/webhook', {
-      method: 'POST',
-      body: JSON.stringify({ signedPayload }),
-      headers: { 'Content-Type': 'application/json' },
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.received).toBe(true)
-  })
-
-  it('handles DID_FAIL_TO_RENEW notification', async () => {
-    const admin = mockAdminClient()
-    const ch = chainMock(null, null)
-    admin.from.mockReturnValue(ch)
-    vi.mocked(createAdminClient).mockReturnValue(admin as never)
-
-    const transactionInfo = encodeJWS({
-      appAccountToken: 'user-1',
-      productId: 'amida_pro_monthly',
-      originalTransactionId: 'txn-123',
-    })
-
-    const signedPayload = encodeSignedPayload({
-      notificationType: 'DID_FAIL_TO_RENEW',
-      data: { signedTransactionInfo: transactionInfo },
-    })
-
-    const { POST } = await import('@/app/api/iap/webhook/route')
-    const req = new Request('http://localhost/api/iap/webhook', {
-      method: 'POST',
-      body: JSON.stringify({ signedPayload }),
-      headers: { 'Content-Type': 'application/json' },
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.received).toBe(true)
-  })
-
-  it('looks up user by transaction ID when no appAccountToken', async () => {
-    const admin = mockAdminClient()
-    const lookupCh = chainMock({ user_id: 'user-2' }, null)
-    lookupCh.single = vi.fn().mockResolvedValue({ data: { user_id: 'user-2' }, error: null })
-    const updateCh = chainMock(null, null)
-    admin.from.mockReturnValueOnce(lookupCh).mockReturnValue(updateCh)
-    vi.mocked(createAdminClient).mockReturnValue(admin as never)
-
-    const transactionInfo = encodeJWS({
-      productId: 'amida_pro_monthly',
-      originalTransactionId: 'txn-456',
-    })
-
-    const signedPayload = encodeSignedPayload({
-      notificationType: 'SUBSCRIBED',
-      data: { signedTransactionInfo: transactionInfo },
-    })
-
-    const { POST } = await import('@/app/api/iap/webhook/route')
-    const req = new Request('http://localhost/api/iap/webhook', {
-      method: 'POST',
-      body: JSON.stringify({ signedPayload }),
-      headers: { 'Content-Type': 'application/json' },
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.received).toBe(true)
-  })
-
-  it('returns received:true even when user not found', async () => {
-    const admin = mockAdminClient()
-    const lookupCh = chainMock(null, null)
-    lookupCh.single = vi.fn().mockResolvedValue({ data: null, error: null })
-    admin.from.mockReturnValue(lookupCh)
-    vi.mocked(createAdminClient).mockReturnValue(admin as never)
-
-    const transactionInfo = encodeJWS({
-      productId: 'amida_pro_monthly',
-      originalTransactionId: 'txn-unknown',
-    })
-
-    const signedPayload = encodeSignedPayload({
-      notificationType: 'DID_RENEW',
-      data: { signedTransactionInfo: transactionInfo },
-    })
-
-    const { POST } = await import('@/app/api/iap/webhook/route')
-    const req = new Request('http://localhost/api/iap/webhook', {
-      method: 'POST',
-      body: JSON.stringify({ signedPayload }),
-      headers: { 'Content-Type': 'application/json' },
-    })
-    const res = await POST(req)
-    const body = await res.json()
-    expect(body.received).toBe(true)
-  })
-})
+// Apple webhook scenarios moved to apple-iap-routes.test.ts with verified-data mocks.
 
 // ---------------------------------------------------------------------------
 // 8. stripe/change-plan POST
@@ -1245,10 +1126,12 @@ describe('POST /api/stripe/change-plan', () => {
     const mockStripe = {
       subscriptions: {
         retrieve: vi.fn().mockResolvedValue({
+          customer: 'cus_123', status: 'active',
           items: { data: [{ id: 'si_1', price: { id: 'price_pro_monthly' } }] },
         }),
         update: vi.fn().mockResolvedValue({
-          items: { data: [{ price: { id: 'price_pro_yearly' } }] },
+          status: 'active', cancel_at_period_end: false,
+          items: { data: [{ price: { id: 'price_pro_yearly' }, current_period_start: 1796083200, current_period_end: 1827619200 }] },
         }),
       },
       subscriptionSchedules: {
@@ -1266,7 +1149,9 @@ describe('POST /api/stripe/change-plan', () => {
     })
     const res = await POST(req)
     const body = await res.json()
+    expect(res.status).toBe(200)
     expect(body.success).toBe(true)
+    expect(mockStripe.subscriptions.update).toHaveBeenCalledWith('sub_123', { items: [{ id: 'si_1', price: 'price_pro_yearly' }], proration_behavior: 'create_prorations' })
   })
 })
 
@@ -1289,7 +1174,7 @@ describe('POST /api/stripe/cancel', () => {
   it('downgrades directly when no Stripe subscription (admin override)', async () => {
     const client = mockAuthClient()
     const subCh = chainMock(null, null)
-    subCh.single = vi.fn().mockResolvedValue({ data: null, error: null })
+    subCh.single = vi.fn().mockResolvedValue({ data: { stripe_subscription_id: null }, error: null })
     const updateCh = chainMock(null, null)
     client.from.mockReturnValueOnce(subCh).mockReturnValueOnce(updateCh)
     vi.mocked(createClient).mockResolvedValue(client as never)
@@ -1302,9 +1187,9 @@ describe('POST /api/stripe/cancel', () => {
 
   it('cancels Stripe subscription at period end on happy path', async () => {
     const client = mockAuthClient()
-    const subCh = chainMock({ stripe_subscription_id: 'sub_123' }, null)
+    const subCh = chainMock({ stripe_subscription_id: 'sub_123', stripe_customer_id: 'cus_123' }, null)
     subCh.single = vi.fn().mockResolvedValue({
-      data: { stripe_subscription_id: 'sub_123' },
+      data: { stripe_subscription_id: 'sub_123', stripe_customer_id: 'cus_123' },
       error: null,
     })
     const updateCh = chainMock(null, null)
@@ -1313,6 +1198,7 @@ describe('POST /api/stripe/cancel', () => {
 
     const mockStripe = {
       subscriptions: {
+        retrieve: vi.fn().mockResolvedValue({customer:'cus_123'}),
         update: vi.fn().mockResolvedValue({}),
       },
     }
@@ -1347,7 +1233,7 @@ describe('POST /api/stripe/reactivate', () => {
   it('returns 400 when no Stripe subscription found', async () => {
     const client = mockAuthClient()
     const subCh = chainMock(null, null)
-    subCh.single = vi.fn().mockResolvedValue({ data: null, error: null })
+    subCh.single = vi.fn().mockResolvedValue({ data: { stripe_subscription_id: null }, error: null })
     client.from.mockReturnValue(subCh)
     vi.mocked(createClient).mockResolvedValue(client as never)
 
@@ -1358,9 +1244,9 @@ describe('POST /api/stripe/reactivate', () => {
 
   it('reactivates subscription on happy path', async () => {
     const client = mockAuthClient()
-    const subCh = chainMock({ stripe_subscription_id: 'sub_123' }, null)
+    const subCh = chainMock({ stripe_subscription_id: 'sub_123', stripe_customer_id: 'cus_123' }, null)
     subCh.single = vi.fn().mockResolvedValue({
-      data: { stripe_subscription_id: 'sub_123' },
+      data: { stripe_subscription_id: 'sub_123', stripe_customer_id: 'cus_123' },
       error: null,
     })
     const updateCh = chainMock(null, null)
@@ -1369,6 +1255,7 @@ describe('POST /api/stripe/reactivate', () => {
 
     const mockStripe = {
       subscriptions: {
+        retrieve: vi.fn().mockResolvedValue({customer:'cus_123'}),
         update: vi.fn().mockResolvedValue({}),
       },
     }
@@ -1392,6 +1279,7 @@ describe('POST /api/stripe/cancel-downgrade', () => {
   beforeEach(() => vi.clearAllMocks())
 
   it('returns 429 when rate limited', async () => {
+    vi.mocked(createClient).mockResolvedValue(mockAuthClient() as never)
     vi.mocked(rateLimit).mockReturnValue({ success: false, remaining: 0 } as never)
 
     const { POST } = await import('@/app/api/stripe/cancel-downgrade/route')
@@ -1411,9 +1299,9 @@ describe('POST /api/stripe/cancel-downgrade', () => {
 
   it('returns 400 when no pending downgrade', async () => {
     const client = mockAuthClient()
-    const subCh = chainMock({ stripe_subscription_id: 'sub_123', pending_plan: null }, null)
+    const subCh = chainMock({ stripe_subscription_id: 'sub_123', stripe_customer_id: 'cus_123', pending_plan: null }, null)
     subCh.single = vi.fn().mockResolvedValue({
-      data: { stripe_subscription_id: 'sub_123', pending_plan: null },
+      data: { stripe_subscription_id: 'sub_123', stripe_customer_id: 'cus_123', pending_plan: null },
       error: null,
     })
     client.from.mockReturnValue(subCh)
@@ -1426,9 +1314,9 @@ describe('POST /api/stripe/cancel-downgrade', () => {
 
   it('cancels downgrade on happy path', async () => {
     const client = mockAuthClient()
-    const subCh = chainMock({ stripe_subscription_id: 'sub_123', pending_plan: 'pro' }, null)
+    const subCh = chainMock({ stripe_subscription_id: 'sub_123', stripe_customer_id: 'cus_123', pending_plan: 'pro' }, null)
     subCh.single = vi.fn().mockResolvedValue({
-      data: { stripe_subscription_id: 'sub_123', pending_plan: 'pro' },
+      data: { stripe_subscription_id: 'sub_123', stripe_customer_id: 'cus_123', pending_plan: 'pro' },
       error: null,
     })
     const updateCh = chainMock(null, null)
@@ -1437,7 +1325,7 @@ describe('POST /api/stripe/cancel-downgrade', () => {
 
     const mockStripe = {
       subscriptions: {
-        retrieve: vi.fn().mockResolvedValue({ schedule: 'sched_123' }),
+        retrieve: vi.fn().mockResolvedValue({ customer: 'cus_123', schedule: 'sched_123' }),
       },
       subscriptionSchedules: {
         release: vi.fn().mockResolvedValue({}),
@@ -1454,9 +1342,9 @@ describe('POST /api/stripe/cancel-downgrade', () => {
 
   it('returns 500 on Stripe error', async () => {
     const client = mockAuthClient()
-    const subCh = chainMock({ stripe_subscription_id: 'sub_123', pending_plan: 'pro' }, null)
+    const subCh = chainMock({ stripe_subscription_id: 'sub_123', stripe_customer_id: 'cus_123', pending_plan: 'pro' }, null)
     subCh.single = vi.fn().mockResolvedValue({
-      data: { stripe_subscription_id: 'sub_123', pending_plan: 'pro' },
+      data: { stripe_subscription_id: 'sub_123', stripe_customer_id: 'cus_123', pending_plan: 'pro' },
       error: null,
     })
     client.from.mockReturnValue(subCh)
@@ -1499,7 +1387,7 @@ describe('POST /api/stripe/sync', () => {
   it('returns synced:false when no Stripe customer', async () => {
     const client = mockAuthClient()
     const subCh = chainMock(null, null)
-    subCh.single = vi.fn().mockResolvedValue({ data: null, error: null })
+    subCh.single = vi.fn().mockResolvedValue({ data: { stripe_customer_id: null }, error: null })
     client.from.mockReturnValue(subCh)
     vi.mocked(createClient).mockResolvedValue(client as never)
 
@@ -1512,9 +1400,9 @@ describe('POST /api/stripe/sync', () => {
 
   it('returns synced:false when no active Stripe subscription', async () => {
     const client = mockAuthClient()
-    const subCh = chainMock({ stripe_customer_id: 'cus_123', admin_override: false }, null)
+    const subCh = chainMock({ stripe_customer_id: 'cus_123', updated_at: '2026-12-04T10:00:00Z', admin_override: false }, null)
     subCh.single = vi.fn().mockResolvedValue({
-      data: { stripe_customer_id: 'cus_123', admin_override: false },
+      data: { stripe_customer_id: 'cus_123', updated_at: '2026-12-04T10:00:00Z', admin_override: false },
       error: null,
     })
     client.from.mockReturnValue(subCh)
@@ -1522,7 +1410,7 @@ describe('POST /api/stripe/sync', () => {
 
     const mockStripe = {
       subscriptions: {
-        list: vi.fn().mockResolvedValue({ data: [] }),
+        list: vi.fn().mockImplementation(async function* () {}),
       },
     }
     vi.mocked(getStripe).mockReturnValue(mockStripe as never)
@@ -1531,14 +1419,14 @@ describe('POST /api/stripe/sync', () => {
     const res = await POST()
     const body = await res.json()
     expect(body.synced).toBe(false)
-    expect(body.reason).toBe('No active subscription in Stripe')
+    expect(body.reason).toBe('No current subscription in Stripe')
   })
 
   it('syncs active subscription on happy path', async () => {
     const client = mockAuthClient()
-    const subCh = chainMock({ stripe_customer_id: 'cus_123', admin_override: false }, null)
+    const subCh = chainMock({ stripe_customer_id: 'cus_123', updated_at: '2026-12-04T10:00:00Z', admin_override: false }, null)
     subCh.single = vi.fn().mockResolvedValue({
-      data: { stripe_customer_id: 'cus_123', admin_override: false },
+      data: { stripe_customer_id: 'cus_123', updated_at: '2026-12-04T10:00:00Z', admin_override: false },
       error: null,
     })
     const updateCh = chainMock(null, null)
@@ -1548,10 +1436,9 @@ describe('POST /api/stripe/sync', () => {
     const now = Math.floor(Date.now() / 1000)
     const mockStripe = {
       subscriptions: {
-        list: vi.fn().mockResolvedValue({
-          data: [
-            {
-              id: 'sub_123',
+        list: vi.fn().mockImplementation(async function* () {
+            yield {
+              id: 'sub_123', customer: 'cus_123', status: 'active',
               cancel_at_period_end: false,
               items: {
                 data: [
@@ -1562,8 +1449,7 @@ describe('POST /api/stripe/sync', () => {
                   },
                 ],
               },
-            },
-          ],
+            }
         }),
       },
     }
@@ -1579,9 +1465,9 @@ describe('POST /api/stripe/sync', () => {
 
   it('respects admin_override when syncing', async () => {
     const client = mockAuthClient()
-    const subCh = chainMock({ stripe_customer_id: 'cus_123', admin_override: true }, null)
+    const subCh = chainMock({ stripe_customer_id: 'cus_123', updated_at: '2026-12-04T10:00:00Z', admin_override: true }, null)
     subCh.single = vi.fn().mockResolvedValue({
-      data: { stripe_customer_id: 'cus_123', admin_override: true },
+      data: { stripe_customer_id: 'cus_123', updated_at: '2026-12-04T10:00:00Z', admin_override: true },
       error: null,
     })
     const updateCh = chainMock(null, null)
@@ -1591,10 +1477,9 @@ describe('POST /api/stripe/sync', () => {
     const now = Math.floor(Date.now() / 1000)
     const mockStripe = {
       subscriptions: {
-        list: vi.fn().mockResolvedValue({
-          data: [
-            {
-              id: 'sub_123',
+        list: vi.fn().mockImplementation(async function* () {
+            yield {
+              id: 'sub_123', customer: 'cus_123', status: 'active',
               cancel_at_period_end: false,
               items: {
                 data: [
@@ -1605,8 +1490,7 @@ describe('POST /api/stripe/sync', () => {
                   },
                 ],
               },
-            },
-          ],
+            }
         }),
       },
     }

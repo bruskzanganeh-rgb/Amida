@@ -9,6 +9,7 @@ export async function GET(request: NextRequest) {
   const userId = request.nextUrl.searchParams.get('user_id')
   const activeOnly = request.nextUrl.searchParams.get('active_only') === 'true'
   const from = request.nextUrl.searchParams.get('from')
+  const before = request.nextUrl.searchParams.get('before')
   const to = request.nextUrl.searchParams.get('to')
   const page = parseInt(request.nextUrl.searchParams.get('page') || '1')
   const limit = Math.min(parseInt(request.nextUrl.searchParams.get('limit') || '50'), 100)
@@ -26,6 +27,7 @@ export async function GET(request: NextRequest) {
     query = query.is('ended_at', null).gte('last_active_at', fiveMinAgo)
   }
   if (from) query = query.gte('started_at', from)
+  if (before) query = query.lt('started_at', before)
   if (to) query = query.lte('started_at', to)
 
   const { data, count, error } = await query

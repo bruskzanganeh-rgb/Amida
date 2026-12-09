@@ -1,8 +1,12 @@
 'use client'
 
+import styles from './register-table.module.css'
 import { useEffect, useState } from 'react'
 import { useTranslations, useLocale } from 'next-intl'
 import { createClient } from '@/lib/supabase/client'
+import { confirmedWrite } from '@/lib/confirmed-write'
+import useSWR from 'swr'
+import { useCompany } from '@/lib/hooks/use-company'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -28,8 +32,6 @@ export default function GigTypesPage() {
   const tGigTypes = useTranslations('gigTypes')
   const locale = useLocale()
 
-  const [gigTypes, setGigTypes] = useState<GigType[]>([])
-  const [loading, setLoading] = useState(true)
   const [showCreateDialog, setShowCreateDialog] = useState(false)
 
   useEffect(() => {
@@ -43,22 +45,15 @@ export default function GigTypesPage() {
   const [gigTypeToDelete, setGigTypeToDelete] = useState<string | null>(null)
   const supabase = createClient()
 
-  const [refreshKey, setRefreshKey] = useState(0)
-
-  useEffect(() => {
-    async function loadGigTypes() {
-      setLoading(true)
+  const { userId, companyId } = useCompany()
+  const { data: gigTypes = [], isLoading: loading, error: loadError, mutate } = useSWR<GigType[]>(
+    userId && companyId ? ['gig-types', userId, companyId] : null,
+    async () => {
       const { data, error } = await supabase.from('gig_types').select('*').order('name')
-
-      if (error) {
-        console.error('Error loading gig types:', error)
-      } else {
-        setGigTypes(data || [])
-      }
-      setLoading(false)
-    }
-    loadGigTypes()
-  }, [supabase, refreshKey])
+      if (error) throw error
+      return data || []
+    },
+  )
 
   function confirmDelete(id: string) {
     setGigTypeToDelete(id)
@@ -66,13 +61,12 @@ export default function GigTypesPage() {
   }
 
   async function handleDelete(id: string) {
-    const { error } = await supabase.from('gig_types').delete().eq('id', id)
+    const saved = await confirmedWrite(() => supabase.from('gig_types').delete().eq('id', id).select('id').single(), 'id', id)
 
-    if (error) {
-      console.error('Error deleting gig type:', error)
+    if (!saved) {
       toast.error(tGigTypes('deleteError'))
     } else {
-      setRefreshKey((k) => k + 1)
+      mutate()
     }
   }
 
@@ -86,10 +80,12 @@ export default function GigTypesPage() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? (
+          {loadError ? (
+            <div role="alert" className="space-y-2 py-4"><p>{tGigTypes('loadError')}</p><Button variant="outline" onClick={() => mutate()}>{tc('retry')}</Button></div>
+          ) : loading || !userId || !companyId ? (
             <div className="text-center py-8 text-muted-foreground">{tc('loading')}</div>
           ) : (
-            <Table>
+            <Table className={styles.registerTable} data-register="types">
               <TableHeader>
                 <TableRow>
                   <TableHead>{tGigTypes('name')}</TableHead>
@@ -102,23 +98,27 @@ export default function GigTypesPage() {
               <TableBody>
                 {gigTypes.map((type) => (
                   <TableRow key={type.id}>
-                    <TableCell className="font-medium">{type.name}</TableCell>
+                    <TableCell data-field="name" className="font-medium">{type.name}</TableCell>
                     {locale !== 'en' && (
-                      <TableCell>
+                      <TableCell data-field="translation">
+                        <span className={styles.mobileLabel}>{tGigTypes('nameEn')}: </span>
                         <span className="text-sm text-muted-foreground">{type.name_en || '-'}</span>
                       </TableCell>
                     )}
-                    <TableCell>
+                    <TableCell data-field="vat">
+                      <span className={styles.mobileLabel}>{tGigTypes('vatRate')}: </span>
                       <Badge variant="outline">{type.vat_rate}%</Badge>
                     </TableCell>
-                    <TableCell>
-                      <div className="w-4 h-4 rounded" style={{ backgroundColor: type.color || '#gray' }} />
+                    <TableCell data-field="color">
+                      <span className={styles.mobileLabel}>{tGigTypes('color')}: </span>
+                      <div className="w-4 h-4 rounded" style={{ backgroundColor: type.color || '#808080' }} />
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell data-field="actions" className="text-right">
                       <div className="flex items-center justify-end gap-2">
                         <Button
                           variant="ghost"
                           size="sm"
+                          aria-label={tc('edit')}
                           onClick={() => {
                             setSelectedGigType(type)
                             setShowEditDialog(true)
@@ -126,7 +126,7 @@ export default function GigTypesPage() {
                         >
                           <Edit className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="sm" onClick={() => confirmDelete(type.id)}>
+                        <Button variant="ghost" size="sm" aria-label={tc('delete')} onClick={() => confirmDelete(type.id)}>
                           <Trash2 className="h-4 w-4 text-destructive" />
                         </Button>
                       </div>
@@ -142,7 +142,7 @@ export default function GigTypesPage() {
       <CreateGigTypeDialog
         open={showCreateDialog}
         onOpenChange={setShowCreateDialog}
-        onSuccess={() => setRefreshKey((k) => k + 1)}
+        onSuccess={() => mutate()}
       />
 
       <EditGigTypeDialog
@@ -152,7 +152,7 @@ export default function GigTypesPage() {
           setShowEditDialog(open)
           if (!open) setSelectedGigType(null)
         }}
-        onSuccess={() => setRefreshKey((k) => k + 1)}
+        onSuccess={() => mutate()}
       />
 
       <ConfirmDialog

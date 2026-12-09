@@ -1,5 +1,6 @@
 'use client'
 
+import './finance-toolbar.css'
 import { Suspense } from 'react'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
 import { useTranslations } from 'next-intl'
@@ -71,7 +72,7 @@ export function FinancePageContent() {
       <div className="space-y-6">
         <Tabs value={currentTab} onValueChange={handleTabChange}>
           <div className="flex items-center justify-between gap-2">
-            <TabsList>
+            <TabsList className="finance-section-tabs amida-action-tabs">
               <TabsTrigger value="invoices" className="gap-2">
                 <FileText className="h-4 w-4" />
                 {tInvoice('invoices')}
@@ -94,25 +95,25 @@ export function FinancePageContent() {
               </TabsTrigger>
             </TabsList>
             {currentTab === 'invoices' && (
-              <Button size="sm" onClick={() => requestAction('create-invoice')}>
+              <Button size="sm" className="amida-primary-create" aria-label={tInvoice('newInvoice')} onClick={() => requestAction('create-invoice')}>
                 <Plus className="h-4 w-4 sm:mr-2" />
                 <span className="hidden sm:inline">{tInvoice('newInvoice')}</span>
               </Button>
             )}
             {currentTab === 'clients' && (
-              <Button size="sm" onClick={() => window.dispatchEvent(new Event('create-client'))}>
+              <Button size="sm" className="amida-primary-create" aria-label={tClient('newClient')} onClick={() => window.dispatchEvent(new Event('create-client'))}>
                 <Plus className="h-4 w-4 sm:mr-2" />
                 <span className="hidden sm:inline">{tClient('newClient')}</span>
               </Button>
             )}
             {currentTab === 'gig-types' && (
-              <Button size="sm" onClick={() => window.dispatchEvent(new Event('create-gig-type'))}>
+              <Button size="sm" className="amida-primary-create" aria-label={tGigTypes('newGigType')} onClick={() => window.dispatchEvent(new Event('create-gig-type'))}>
                 <Plus className="h-4 w-4 sm:mr-2" />
                 <span className="hidden sm:inline">{tGigTypes('newGigType')}</span>
               </Button>
             )}
             {currentTab === 'positions' && (
-              <Button size="sm" onClick={() => window.dispatchEvent(new Event('create-position'))}>
+              <Button size="sm" className="amida-primary-create" aria-label={tPositions('newPosition')} onClick={() => window.dispatchEvent(new Event('create-position'))}>
                 <Plus className="h-4 w-4 sm:mr-2" />
                 <span className="hidden sm:inline">{tPositions('newPosition')}</span>
               </Button>

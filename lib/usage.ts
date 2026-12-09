@@ -1,9 +1,11 @@
+import { readTierLimits } from '@/lib/tier-limits'
+import { getEffectiveSubscription } from '@/lib/effective-subscription'
 import { createAdminClient } from '@/lib/supabase/admin'
 
 type Plan = 'free' | 'pro' | 'team'
 
 async function getTierLimits(supabaseAdmin: ReturnType<typeof createAdminClient>, plan: Plan) {
-  const { data } = await supabaseAdmin
+  const { data, error } = await supabaseAdmin
     .from('platform_config')
     .select('key, value')
     .in('key', [
@@ -13,62 +15,29 @@ async function getTierLimits(supabaseAdmin: ReturnType<typeof createAdminClient>
       `${plan}_storage_mb`,
     ])
 
+  if (error) throw new Error('Could not load usage limits')
   const config: Record<string, string> = {}
   data?.forEach((d) => {
     config[d.key] = d.value
   })
 
-  return {
-    invoices: parseInt(config[`${plan}_invoice_limit`] || '0'),
-    receiptScans: parseInt(config[`${plan}_receipt_scan_limit`] || '0'),
-    emailSends: parseInt(config[`${plan}_email_send_limit`] || '0'),
-    storageMb: parseInt(config[`${plan}_storage_mb`] || '0'),
-  }
+  return readTierLimits(config, plan)
 }
 
-export async function incrementUsage(userId: string, type: 'invoice' | 'receipt_scan' | 'email_send') {
-  const supabaseAdmin = createAdminClient()
-  const now = new Date()
-  const year = now.getFullYear()
-  const month = now.getMonth() + 1
+/** Trusted ceiling for the database's atomic email reservation. Zero is unlimited. */
+export async function emailSendCeiling(userId: string, admin = createAdminClient()) {
+  const { plan } = await getEffectiveSubscription(userId, admin)
+  return (await getTierLimits(admin, plan)).emailSends
+}
 
-  const { data: existing } = await supabaseAdmin
-    .from('usage_tracking')
-    .select('id, invoice_count, receipt_scan_count, email_send_count')
-    .eq('user_id', userId)
-    .eq('year', year)
-    .eq('month', month)
-    .single()
-
-  const fieldMap = {
-    invoice: 'invoice_count',
-    receipt_scan: 'receipt_scan_count',
-    email_send: 'email_send_count',
-  } as const
-
-  const countMap = {
-    invoice: existing?.invoice_count,
-    receipt_scan: existing?.receipt_scan_count,
-    email_send: existing?.email_send_count,
-  } as const
-
-  if (existing) {
-    const field = fieldMap[type]
-    const currentCount = countMap[type]
-    await supabaseAdmin
-      .from('usage_tracking')
-      .update({ [field]: (currentCount ?? 0) + 1 })
-      .eq('id', existing.id)
-  } else {
-    await supabaseAdmin.from('usage_tracking').insert({
-      user_id: userId,
-      year,
-      month,
-      invoice_count: type === 'invoice' ? 1 : 0,
-      receipt_scan_count: type === 'receipt_scan' ? 1 : 0,
-      email_send_count: type === 'email_send' ? 1 : 0,
-    })
-  }
+export async function incrementUsage(userId: string, type: 'invoice' | 'receipt_scan' | 'email_send', limit = Infinity) {
+  const ceiling = limit === Infinity ? 0 : limit
+  if (!Number.isSafeInteger(ceiling) || ceiling < 0) throw new Error('Invalid usage limit')
+  const { data, error } = await createAdminClient().rpc('increment_server_usage', {
+    p_user_id: userId, p_type: type, p_limit: ceiling,
+  })
+  if (error || typeof data !== 'boolean') throw new Error('Usage could not be recorded')
+  if (!data) throw new Error('Usage limit reached')
 }
 
 export async function checkUsageLimit(
@@ -76,16 +45,7 @@ export async function checkUsageLimit(
   type: 'invoice' | 'receipt_scan' | 'email_send',
 ): Promise<{ allowed: boolean; current: number; limit: number }> {
   const supabaseAdmin = createAdminClient()
-  const { data: subscription } = await supabaseAdmin
-    .from('subscriptions')
-    .select('plan, status')
-    .eq('user_id', userId)
-    .single()
-
-  const plan: Plan =
-    subscription?.status === 'active' && (subscription?.plan === 'pro' || subscription?.plan === 'team')
-      ? (subscription.plan as Plan)
-      : 'free'
+  const { plan } = await getEffectiveSubscription(userId, supabaseAdmin)
 
   const tierLimits = await getTierLimits(supabaseAdmin, plan)
   const rawLimitMap = {
@@ -105,8 +65,8 @@ export async function checkUsageLimit(
     .from('usage_tracking')
     .select('invoice_count, receipt_scan_count, email_send_count')
     .eq('user_id', userId)
-    .eq('year', now.getFullYear())
-    .eq('month', now.getMonth() + 1)
+    .eq('year', now.getUTCFullYear())
+    .eq('month', now.getUTCMonth() + 1)
     .maybeSingle()
 
   // No row yet (first use this month) is fine → count 0. But a real read error
@@ -126,38 +86,24 @@ export async function checkUsageLimit(
   return { allowed: current < limit, current, limit }
 }
 
-export async function checkStorageQuota(userId: string): Promise<{
+export async function checkStorageQuota(userId: string, incomingBytes = 0): Promise<{
   allowed: boolean
   usedBytes: number
   limitBytes: number
   plan: string
 }> {
+  if (!Number.isSafeInteger(incomingBytes) || incomingBytes < 0) throw new Error('Invalid file size')
   const supabaseAdmin = createAdminClient()
-  const { data: sub } = await supabaseAdmin.from('subscriptions').select('plan, status').eq('user_id', userId).single()
-
-  const plan: Plan =
-    sub?.status === 'active' && (sub?.plan === 'pro' || sub?.plan === 'team') ? (sub.plan as Plan) : 'free'
+  const { plan } = await getEffectiveSubscription(userId, supabaseAdmin)
 
   const tierLimits = await getTierLimits(supabaseAdmin, plan)
   const limitBytes = tierLimits.storageMb === 0 ? Infinity : tierLimits.storageMb * 1024 * 1024
 
-  const { data: attRows } = await supabaseAdmin.from('gig_attachments').select('file_size').eq('user_id', userId)
+  // Aggregate in PostgreSQL so the REST row limit cannot truncate usage.
+  const { data: usedBytes, error } = await supabaseAdmin.rpc('storage_usage_bytes', { p_user_id: userId })
+  if (error || typeof usedBytes !== 'number' || !Number.isSafeInteger(usedBytes) || usedBytes < 0) {
+    throw new Error('Storage usage unavailable')
+  }
 
-  const attBytes = (attRows || []).reduce((sum, r) => sum + (r.file_size || 0), 0)
-
-  const { data: expRows } = await supabaseAdmin
-    .from('expenses')
-    .select('file_size')
-    .eq('user_id', userId)
-    .not('attachment_url', 'is', null)
-
-  const expBytes = (expRows || []).reduce((sum, r) => sum + (r.file_size || 0), 0)
-
-  const { data: docRows } = await supabaseAdmin.from('company_documents').select('file_size').eq('user_id', userId)
-
-  const docBytes = (docRows || []).reduce((sum, r) => sum + (r.file_size || 0), 0)
-
-  const usedBytes = attBytes + expBytes + docBytes
-
-  return { allowed: usedBytes < limitBytes, usedBytes, limitBytes, plan }
+  return { allowed: usedBytes < limitBytes && incomingBytes <= limitBytes - usedBytes, usedBytes, limitBytes, plan }
 }

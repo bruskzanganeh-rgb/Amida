@@ -1,0 +1,9 @@
+const fs=require('node:fs'),cp=require('node:child_process');
+const source=fs.readFileSync('scripts/release-schema-difference.cjs','utf8');const sql=source.match(/const sql=`([\s\S]*?)`;/)[1];
+const r=cp.spawnSync('docker',['exec','-i','-u','postgres','supabase_db_amida-release-20261204','psql','-X','-qAt','-h','127.0.0.1','-p','5435','-U','restore_bootstrap','-d','postgres','-v','ON_ERROR_STOP=1'],{input:sql,encoding:'utf8',timeout:30000,maxBuffer:8*1024*1024});if(r.status!==0)throw new Error('Isolated catalog query failed');
+const rehearsal=JSON.parse(r.stdout.trim()),local=JSON.parse(cp.execFileSync('/opt/homebrew/opt/libpq/bin/psql',['postgresql://postgres:postgres@127.0.0.1:58322/postgres','-X','-qAt','-v','ON_ERROR_STOP=1'],{input:sql,encoding:'utf8',maxBuffer:8*1024*1024}).trim());
+const key={tables:x=>x.name,columns:x=>x.table_name+'.'+x.column_name,functions:x=>x.name+'('+x.args+')'};const diff={};
+for(const kind of Object.keys(key)){const a=new Map(local[kind].map(x=>[key[kind](x),x])),b=new Map(rehearsal[kind].map(x=>[key[kind](x),x]));diff[kind]={missing:[...a.keys()].filter(k=>!b.has(k)),extra:[...b.keys()].filter(k=>!a.has(k)),different:[...a.keys()].filter(k=>b.has(k)&&JSON.stringify(a.get(k))!==JSON.stringify(b.get(k)))};}
+fs.writeFileSync('../amida/review/implementation-rehearsal-catalog-20261205.json',JSON.stringify({date:new Date().toISOString(),readOnly:true,diff,limits:['Compared fresh local and isolated rehearsal catalogs; not data-flow verification','Column order differences may be harmless but must be classified']},null,2));
+fs.writeFileSync('../amida/review/implementation-rehearsal-catalog-detail-20261205.json',JSON.stringify({rehearsal,local},null,2));
+console.log(JSON.stringify(Object.fromEntries(Object.entries(diff).map(([k,v])=>[k,Object.fromEntries(Object.entries(v).map(([a,b])=>[a,b.length]))]))));

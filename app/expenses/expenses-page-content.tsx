@@ -47,7 +47,7 @@ export function ExpensesPageContent() {
       <div className="lg:h-[calc(100vh-7rem)] lg:flex lg:flex-col space-y-6">
         <div className="flex items-center justify-between gap-2">
           <h1 className="text-2xl font-bold">{tExpense('expenses')}</h1>
-          <Button size="sm" onClick={() => requestAction('upload-receipt')}>
+          <Button size="sm" className="amida-primary-create" aria-label={tExpense('uploadReceipt')} onClick={() => requestAction('upload-receipt')}>
             <Upload className="h-4 w-4 sm:mr-2" />
             <span className="hidden sm:inline">{tExpense('uploadReceipt')}</span>
           </Button>

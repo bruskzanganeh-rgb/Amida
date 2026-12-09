@@ -53,20 +53,20 @@ describe('lib/stripe.ts', () => {
       process.env = originalEnv
     })
 
-    it('returns "pro" for null priceId', () => {
-      expect(getPlanFromPriceId(null)).toBe('pro')
+    it('rejects null priceId', () => {
+      expect(() => getPlanFromPriceId(null)).toThrow('Unrecognized Stripe price')
     })
 
-    it('returns "pro" for undefined priceId', () => {
-      expect(getPlanFromPriceId(undefined)).toBe('pro')
+    it('rejects undefined priceId', () => {
+      expect(() => getPlanFromPriceId(undefined)).toThrow('Unrecognized Stripe price')
     })
 
-    it('returns "pro" for empty string priceId', () => {
-      expect(getPlanFromPriceId('')).toBe('pro')
+    it('rejects empty string priceId', () => {
+      expect(() => getPlanFromPriceId('')).toThrow('Unrecognized Stripe price')
     })
 
-    it('returns "pro" when priceId does not match team prices', () => {
-      expect(getPlanFromPriceId('price_unknown_123')).toBe('pro')
+    it('rejects unknown prices', () => {
+      expect(() => getPlanFromPriceId('price_unknown_123')).toThrow('Unrecognized Stripe price')
     })
 
     it('returns "team" when priceId matches STRIPE_TEAM_MONTHLY_PRICE_ID', () => {
@@ -92,7 +92,7 @@ describe('lib/stripe.ts', () => {
     it('filters out falsy env vars', () => {
       process.env.STRIPE_TEAM_MONTHLY_PRICE_ID = ''
       process.env.STRIPE_TEAM_YEARLY_PRICE_ID = undefined
-      expect(getPlanFromPriceId('price_unknown')).toBe('pro')
+      expect(() => getPlanFromPriceId('price_unknown')).toThrow('Unrecognized Stripe price')
     })
   })
 })
@@ -208,115 +208,15 @@ describe('lib/usage.ts', () => {
   })
 
   describe('incrementUsage', () => {
-    it('creates new tracking row when none exists', async () => {
-      const mockInsert = vi.fn().mockResolvedValue({ error: null })
-      const mockSingle = vi.fn().mockResolvedValue({ data: null, error: { code: 'PGRST116' } })
-      const mockAdmin = {
-        from: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  single: mockSingle,
-                }),
-              }),
-            }),
-          }),
-          insert: mockInsert,
-        }),
-      }
-      vi.mocked(createAdminClient).mockReturnValue(mockAdmin as never)
-
-      await incrementUsage('user-1', 'invoice')
-      expect(mockInsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          user_id: 'user-1',
-          invoice_count: 1,
-          receipt_scan_count: 0,
-        }),
-      )
+    it.each(['invoice', 'receipt_scan', 'email_send'] as const)('records %s through atomic server operation', async type => {
+      const rpc = vi.fn().mockResolvedValue({data:true,error:null})
+      vi.mocked(createAdminClient).mockReturnValue({rpc} as never)
+      await incrementUsage('user-1',type)
+      expect(rpc).toHaveBeenCalledWith('increment_server_usage',{p_user_id:'user-1',p_type:type,p_limit:0})
     })
-
-    it('updates existing row for invoice type', async () => {
-      const mockUpdate = vi.fn().mockReturnValue({
-        eq: vi.fn().mockResolvedValue({ error: null }),
-      })
-      const mockSingle = vi.fn().mockResolvedValue({
-        data: { id: 'track-1', invoice_count: 3, receipt_scan_count: 1 },
-      })
-      const mockAdmin = {
-        from: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  single: mockSingle,
-                }),
-              }),
-            }),
-          }),
-          update: mockUpdate,
-        }),
-      }
-      vi.mocked(createAdminClient).mockReturnValue(mockAdmin as never)
-
-      await incrementUsage('user-1', 'invoice')
-      expect(mockUpdate).toHaveBeenCalledWith({ invoice_count: 4 })
-    })
-
-    it('updates existing row for receipt_scan type', async () => {
-      const mockUpdate = vi.fn().mockReturnValue({
-        eq: vi.fn().mockResolvedValue({ error: null }),
-      })
-      const mockSingle = vi.fn().mockResolvedValue({
-        data: { id: 'track-1', invoice_count: 2, receipt_scan_count: 5 },
-      })
-      const mockAdmin = {
-        from: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  single: mockSingle,
-                }),
-              }),
-            }),
-          }),
-          update: mockUpdate,
-        }),
-      }
-      vi.mocked(createAdminClient).mockReturnValue(mockAdmin as never)
-
-      await incrementUsage('user-1', 'receipt_scan')
-      expect(mockUpdate).toHaveBeenCalledWith({ receipt_scan_count: 6 })
-    })
-
-    it('creates new row for receipt_scan when no existing', async () => {
-      const mockInsert = vi.fn().mockResolvedValue({ error: null })
-      const mockSingle = vi.fn().mockResolvedValue({ data: null })
-      const mockAdmin = {
-        from: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  single: mockSingle,
-                }),
-              }),
-            }),
-          }),
-          insert: mockInsert,
-        }),
-      }
-      vi.mocked(createAdminClient).mockReturnValue(mockAdmin as never)
-
-      await incrementUsage('user-1', 'receipt_scan')
-      expect(mockInsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          invoice_count: 0,
-          receipt_scan_count: 1,
-        }),
-      )
+    it.each([{data:null,error:{message:'unavailable'}},{data:null,error:null},{data:false,error:null}])('does not report success without a confirmed increment', async response => {
+      vi.mocked(createAdminClient).mockReturnValue({rpc:vi.fn().mockResolvedValue(response)} as never)
+      await expect(incrementUsage('user-1','invoice',3)).rejects.toThrow()
     })
   })
 
@@ -353,11 +253,15 @@ describe('lib/usage.ts', () => {
       const ePlan = effectivePlan(plan, status)
       return {
         from: vi.fn().mockImplementation((table: string) => {
+          if (table === 'company_members') {
+            const q = { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(), is: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({data:{company_id:'company',role:'owner'},error:null}) }
+            return q
+          }
           if (table === 'subscriptions') {
             return {
               select: vi.fn().mockReturnValue({
                 eq: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: { plan, status } }),
+                  maybeSingle: vi.fn().mockResolvedValue({ data: { plan, status } }),
                 }),
               }),
             }
@@ -442,12 +346,17 @@ describe('lib/usage.ts', () => {
     function buildStorageMock(plan: string, status: string, attSizes: number[], expSizes: number[]) {
       const ePlan = effectivePlan(plan, status)
       return {
+        rpc: vi.fn().mockResolvedValue({data:[...attSizes,...expSizes].reduce((sum,size)=>sum+(size||0),0),error:null}),
         from: vi.fn().mockImplementation((table: string) => {
+          if (table === 'company_members') {
+            const q = { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(), is: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({data:{company_id:'company',role:'owner'},error:null}) }
+            return q
+          }
           if (table === 'subscriptions') {
             return {
               select: vi.fn().mockReturnValue({
                 eq: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: { plan, status } }),
+                  maybeSingle: vi.fn().mockResolvedValue({ data: { plan, status } }),
                 }),
               }),
             }
@@ -540,14 +449,19 @@ describe('lib/usage.ts', () => {
       expect(result.allowed).toBe(true)
     })
 
-    it('handles null data from queries', async () => {
+    it('rejects unconfirmed storage query results', async () => {
       const mockAdmin = {
+        rpc: vi.fn().mockResolvedValue({data:null,error:null}),
         from: vi.fn().mockImplementation((table: string) => {
+          if (table === 'company_members') {
+            const q = { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(), is: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockResolvedValue({data:{company_id:'company',role:'owner'},error:null}) }
+            return q
+          }
           if (table === 'subscriptions') {
             return {
               select: vi.fn().mockReturnValue({
                 eq: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: { plan: 'free', status: 'active' } }),
+                  maybeSingle: vi.fn().mockResolvedValue({ data: { plan: 'free', status: 'active' } }),
                 }),
               }),
             }
@@ -586,8 +500,7 @@ describe('lib/usage.ts', () => {
         }),
       }
       vi.mocked(createAdminClient).mockReturnValue(mockAdmin as never)
-      const result = await checkStorageQuota('user-1')
-      expect(result.usedBytes).toBe(0)
+      await expect(checkStorageQuota('user-1')).rejects.toThrow('Storage usage unavailable')
     })
   })
 })

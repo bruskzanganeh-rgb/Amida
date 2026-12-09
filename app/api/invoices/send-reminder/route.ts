@@ -1,17 +1,19 @@
+import { invoiceMessageHtml } from '@/lib/invoices/email-message'
+import { deliverMailRequest, findMailRequest, mailInputHash } from '@/lib/invoices/deliver-request'
+import { getEffectiveSubscription } from '@/lib/effective-subscription'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
-import { Resend } from 'resend'
-import { logActivity } from '@/lib/activity'
 import { generateInvoicePdf } from '@/lib/pdf/generator'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { rateLimit, rateLimitResponse } from '@/lib/rate-limit'
-import { checkUsageLimit, incrementUsage } from '@/lib/usage'
+import { checkUsageLimit } from '@/lib/usage'
 
 export async function POST(request: NextRequest) {
   const ip = request.headers.get('x-forwarded-for') || 'unknown'
   const { success } = rateLimit(`send-reminder:${ip}`, 10, 60_000)
   if (!success) return rateLimitResponse()
 
+  let deliveryAttempted = false
   try {
     const supabase = await createClient()
     const {
@@ -24,20 +26,18 @@ export async function POST(request: NextRequest) {
     const body = await request.json()
     const { invoiceId, to, subject, message } = body
 
-    if (!invoiceId || !to || !subject) {
+    if (!invoiceId || (body.resume !== true && (!to || !subject))) {
       return NextResponse.json({ error: 'invoiceId, to and subject required' }, { status: 400 })
     }
 
-    // Check email usage limit
-    const { allowed, current, limit } = await checkUsageLimit(user.id, 'email_send')
-    if (!allowed) {
-      return NextResponse.json(
-        { error: `Email limit reached (${current}/${limit} this month). Upgrade to send more.` },
-        { status: 403 },
-      )
-    }
-
     const serviceSupabase = createAdminClient()
+    // A server-generated id cannot survive a lost response from an old client.
+    const requestId = body.requestId
+    if (requestId === undefined || requestId === null || requestId === '') return NextResponse.json({
+      error:'This page is out of date. Copy your message and reload Amida before sending. No email was sent.',
+      code:'CLIENT_UPDATE_REQUIRED',notStarted:true,
+    },{status:400})
+    if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) return NextResponse.json({error:'Invalid request identity. No email was sent.',notStarted:true,code:'INVALID_REQUEST_ID'},{status:400})
 
     // Fetch invoice (RLS handles company scoping)
     const { data: invoice, error: fetchError } = await supabase
@@ -50,15 +50,23 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invoice not found' }, { status: 404 })
     }
 
+    const previous = await findMailRequest(serviceSupabase, requestId, user.id, invoiceId, 'reminder')
+    const inputHash = body.resume === true && previous ? previous.inputHash : mailInputHash(to, subject, message || '', [])
+    if (previous) {
+      if (previous.inputHash !== inputHash && body.resume !== true) return NextResponse.json({error:'An earlier email is pending. Resume it before changing the message.',deliveryUnknown:true,requestId},{status:409})
+      deliveryAttempted = true
+      const recovered = await deliverMailRequest({db:serviceSupabase,id:requestId,userId:user.id,invoiceId,kind:'reminder',inputHash:previous.inputHash,payload:null})
+      return NextResponse.json(recovered.body,{status:recovered.status})
+    }
+    if (body.resume === true) return NextResponse.json({error:'No previous send was found. Review the email before sending.',notStarted:true},{status:404})
+    const { allowed, current, limit } = await checkUsageLimit(user.id, 'email_send')
+    if (!allowed) return NextResponse.json({error:`Email limit reached (${current}/${limit} this month). Upgrade to send more.`},{status:403})
+
     // Get subscription for branding check
-    const { data: subscription } = await supabase
-      .from('subscriptions')
-      .select('plan, status')
-      .eq('user_id', user.id)
-      .single()
+    const { plan: effectivePlan } = await getEffectiveSubscription(user.id)
 
     const isPaidPlan =
-      (subscription?.plan === 'pro' || subscription?.plan === 'team') && subscription?.status === 'active'
+      effectivePlan === 'pro' || effectivePlan === 'team'
 
     // Fetch company info from companies table
     const { data: membership } = await supabase
@@ -84,11 +92,14 @@ export async function POST(request: NextRequest) {
     }
 
     // Generate PDF directly (avoid server-to-server fetch which lacks auth cookies)
-    const { data: lines } = await supabase
+    const { data: lines, error: linesError } = await supabase
       .from('invoice_lines')
       .select('description, amount, vat_rate')
       .eq('invoice_id', invoiceId)
       .order('sort_order')
+    if (linesError || !Array.isArray(lines)) {
+      return NextResponse.json({ error: 'Invoice lines could not be loaded. Nothing was sent.' }, { status: 503 })
+    }
 
     const clientData = invoice.client as unknown as {
       name: string
@@ -138,7 +149,7 @@ export async function POST(request: NextRequest) {
       },
     ]
 
-    const htmlBody = message ? `<p>${message.replace(/\n/g, '<br>')}</p>` : undefined
+    const htmlBody = invoiceMessageHtml(message)
 
     // Send via Resend (platform email)
     const { data: configRows } = await serviceSupabase
@@ -148,91 +159,40 @@ export async function POST(request: NextRequest) {
 
     const config = Object.fromEntries((configRows || []).map((r) => [r.key, r.value]))
 
-    if (!config.resend_api_key) {
+    if (!config.resend_api_key && process.env.AMIDA_LOCAL_RELEASE_TEST !== '1') {
       return NextResponse.json({ error: 'Platform email is not configured. Contact admin.' }, { status: 400 })
     }
 
-    const resend = new Resend(config.resend_api_key)
     const fromEmail = config.resend_from_email || 'noreply@babalisk.com'
     const fromName = company.company_name || 'Amida'
     const fromAddress = `${fromName} <${fromEmail}>`
 
-    await resend.emails.send({
-      from: fromAddress,
-      replyTo: user.email || undefined,
-      to: [to],
-      bcc: company.invoice_bcc_email?.trim() || undefined,
-      subject,
-      text: message || '',
-      html: htmlBody,
-      attachments: fileAttachments.map((a) => ({
-        filename: a.filename,
-        content: a.content,
-        contentType: a.contentType,
-      })),
-    })
-
-    // Store sent PDF if not already stored
-    try {
-      const { data: existingInvoice } = await serviceSupabase
-        .from('invoices')
-        .select('pdf_url')
-        .eq('id', invoiceId)
-        .single()
-
-      if (!existingInvoice?.pdf_url) {
-        const storagePath = `invoices/${invoiceId}/sent.pdf`
-        const { error: uploadError } = await serviceSupabase.storage.from('expenses').upload(storagePath, pdfBuffer, {
-          contentType: 'application/pdf',
-          upsert: true,
-        })
-
-        if (!uploadError) {
-          await serviceSupabase.from('invoices').update({ pdf_url: storagePath }).eq('id', invoiceId)
-        } else {
-          console.error('Reminder PDF storage upload error:', uploadError)
-        }
-      }
-    } catch (storageErr) {
-      console.error('Reminder PDF storage exception:', storageErr)
-    }
-
-    // Compute next reminder number
-    const { data: maxReminder } = await supabase
+    // Read before sending: unavailable history is not the same as no history.
+    const { error: historyError } = await supabase
       .from('invoice_reminders')
       .select('reminder_number')
       .eq('invoice_id', invoiceId)
       .order('reminder_number', { ascending: false })
       .limit(1)
       .maybeSingle()
+    if (historyError) {
+      return NextResponse.json({ error: 'Reminder history could not be loaded. Nothing was sent.' }, { status: 503 })
+    }
 
-    const reminderNumber = (maxReminder?.reminder_number || 0) + 1
-
-    // Record reminder
-    await supabase.from('invoice_reminders').insert({
-      invoice_id: invoiceId,
-      user_id: user.id,
-      sent_to: to,
-      subject,
-      message: message || null,
-      reminder_number: reminderNumber,
+    deliveryAttempted = true
+    const outcome = await deliverMailRequest({
+      db:serviceSupabase,id:requestId,userId:user.id,invoiceId,kind:'reminder',inputHash,
+      payload:{
+        from:fromAddress,replyTo:user.email || undefined,to:[to],bcc:company.invoice_bcc_email?.trim() || undefined,
+        subject,text:message || '',html:htmlBody,
+        attachments:fileAttachments.map(a=>({filename:a.filename,content:a.content.toString('base64'),contentType:a.contentType})),
+      },
     })
+    return NextResponse.json(outcome.body,{status:outcome.status})
 
-    // Track email usage
-    await incrementUsage(user.id, 'email_send')
-
-    // Log activity
-    await logActivity({
-      userId: user.id,
-      eventType: 'invoice_reminder_sent',
-      entityType: 'invoice',
-      entityId: invoiceId,
-      metadata: { to, invoice_number: invoice.invoice_number, reminder_number: reminderNumber },
-    })
-
-    return NextResponse.json({ success: true, reminderNumber })
   } catch (error) {
     console.error('Send reminder error:', error)
+    if (deliveryAttempted) return NextResponse.json({ deliveryUnknown: true }, { status: 502 })
     const errorMessage = error instanceof Error ? error.message : 'Could not send reminder'
     return NextResponse.json({ error: errorMessage }, { status: 500 })
   }

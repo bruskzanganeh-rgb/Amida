@@ -1,0 +1,20 @@
+BEGIN;
+INSERT INTO auth.users(id,email) VALUES('a1900000-0000-4000-8000-000000000001','apple-one@example.invalid'),('a1900000-0000-4000-8000-000000000002','apple-two@example.invalid');
+INSERT INTO subscriptions(user_id,plan,status) VALUES('a1900000-0000-4000-8000-000000000001','free','active'),('a1900000-0000-4000-8000-000000000002','free','active');
+SELECT set_config('request.jwt.claims','{"role":"service_role"}',true);
+DO $$ DECLARE a uuid:='a1900000-0000-4000-8000-000000000001'; b uuid:='a1900000-0000-4000-8000-000000000002'; r jsonb; BEGIN
+ r:=apply_verified_apple_subscription(a,'190001',1000,'{"plan":"pro","status":"active"}');
+ IF r->>'applied'<>'true' THEN RAISE EXCEPTION 'Initial update missing'; END IF;
+ r:=apply_verified_apple_subscription(a,'190001',999,'{"plan":"free"}');
+ IF r->>'stale'<>'true' OR (SELECT plan FROM subscriptions WHERE user_id=a)<>'pro' THEN RAISE EXCEPTION 'Old event changed plan'; END IF;
+ r:=apply_verified_apple_subscription(a,'190001',1000,'{"plan":"free"}');
+ IF r->>'stale'<>'true' THEN RAISE EXCEPTION 'Replay accepted'; END IF;
+ BEGIN PERFORM apply_verified_apple_subscription(b,'190001',2000,'{"plan":"team"}'); RAISE EXCEPTION 'Another account claimed purchase'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ UPDATE subscriptions SET stripe_subscription_id='sub_test' WHERE user_id=b;
+ BEGIN PERFORM apply_verified_apple_subscription(b,'190002',2000,'{"plan":"pro"}'); RAISE EXCEPTION 'Stripe overwritten'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ UPDATE subscriptions SET stripe_subscription_id=NULL,admin_override=true WHERE user_id=b;
+ BEGIN PERFORM apply_verified_apple_subscription(b,'190002',2000,'{"plan":"pro"}'); RAISE EXCEPTION 'Admin overwritten'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ PERFORM set_config('request.jwt.claims','{"role":"authenticated"}',true);
+ BEGIN PERFORM apply_verified_apple_subscription(a,'190001',3000,'{"plan":"team"}'); RAISE EXCEPTION 'Client changed plan'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+END $$;
+ROLLBACK;

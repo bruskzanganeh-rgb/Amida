@@ -1,3 +1,4 @@
+import { checkUploadCapacity } from '@/lib/storage-capacity'
 import { createClient } from './client'
 
 export type AttachmentCategory = 'gig_info' | 'invoice_doc' | 'schedule'
@@ -22,13 +23,7 @@ export async function uploadGigAttachment(
   category: AttachmentCategory = 'gig_info',
 ): Promise<GigAttachment> {
   // Check storage quota before uploading
-  const quotaRes = await fetch('/api/storage/quota')
-  if (quotaRes.ok) {
-    const quota = await quotaRes.json()
-    if (quota.usedBytes >= quota.limitBytes) {
-      throw new Error('STORAGE_QUOTA_EXCEEDED')
-    }
-  }
+  await checkUploadCapacity(file.size)
 
   const supabase = createClient()
 
