@@ -1,3 +1,5 @@
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 /** Validate reviewed values without recomputing amounts or rejecting credits.
  * Empty optional dates retain the import's existing defaults. */
 export function reviewedImportError(type: string, data: Record<string, unknown>): string | null {
@@ -35,6 +37,18 @@ export function reviewedImportError(type: string, data: Record<string, unknown>)
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(data.selectedClientId))
     )
       return 'Choose a valid client.'
+    if (data.status !== undefined && data.status !== 'sent' && data.status !== 'paid')
+      return 'Check status: choose sent or paid.'
+    if (data.gigIds !== undefined) {
+      if (
+        !Array.isArray(data.gigIds) ||
+        data.gigIds.length > 100 ||
+        data.gigIds.some((id) => typeof id !== 'string' || !UUID.test(id))
+      )
+        return 'Choose valid events.'
+      if (data.gigIds.length > 0 && (typeof data.selectedClientId !== 'string' || !data.selectedClientId))
+        return 'Choose the client of the linked events.'
+    }
   }
   return null
 }

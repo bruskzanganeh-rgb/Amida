@@ -63,6 +63,10 @@ type InvoiceData = {
   vatAmount: number
   total: number
   selectedClientId?: string | null // null = skapa ny, undefined = använd matchning
+  // Invoices sent outside Amida: 'sent' keeps them unpaid. Omitted = 'paid' (historical import).
+  status?: 'sent' | 'paid'
+  // Gigs this invoice bills; linked in the same transaction as the import.
+  gigIds?: string[]
 }
 
 type ImportResult = {
@@ -174,9 +178,13 @@ export async function POST(request: NextRequest) {
         )
       }
       if (part && typeof part !== 'string') {
-        if (part.size > MAX_FILE_SIZE) return NextResponse.json({ error: 'A file exceeds 10MB. Nothing was imported.' }, { status: 413 })
+        if (part.size > MAX_FILE_SIZE)
+          return NextResponse.json({ error: 'A file exceeds 10MB. Nothing was imported.' }, { status: 413 })
         if (part.size === 0 || !ALLOWED_RECEIPT_TYPES.includes(part.type as (typeof ALLOWED_RECEIPT_TYPES)[number]))
-          return NextResponse.json({ error: 'Use a non-empty PDF or supported image. Nothing was imported.' }, { status: 400 })
+          return NextResponse.json(
+            { error: 'Use a non-empty PDF or supported image. Nothing was imported.' },
+            { status: 400 },
+          )
       }
     }
     const metadata = parsed as FileMetadata[]
@@ -296,28 +304,51 @@ export async function POST(request: NextRequest) {
         continue
       }
 
-      const identity = importRetryIdentity(user.id, companyId || '', fileMeta.id, fileMeta.type,
+      const identity = importRetryIdentity(
+        user.id,
+        companyId || '',
+        fileMeta.id,
+        fileMeta.type,
         { data: fileMeta.data, filename: file.name, mime: file.type, suggestedFilename: fileMeta.suggestedFilename },
-        new Uint8Array(await file.arrayBuffer()))
-      const retryTable = fileMeta.type === 'document' ? 'company_documents' : fileMeta.type === 'expense' ? 'expenses' : 'invoices'
+        new Uint8Array(await file.arrayBuffer()),
+      )
+      const retryTable =
+        fileMeta.type === 'document' ? 'company_documents' : fileMeta.type === 'expense' ? 'expenses' : 'invoices'
       const authorizeImport = async () => {
         const { error } = await serviceSupabase.rpc('authorize_import_identity', {
-          p_id: identity.id, p_fingerprint: identity.fingerprint,
-          p_user: user.id, p_company: companyId!, p_table: retryTable,
+          p_id: identity.id,
+          p_fingerprint: identity.fingerprint,
+          p_user: user.id,
+          p_company: companyId!,
+          p_table: retryTable,
         })
         if (error) throw new Error('Could not authorize import. Please retry.')
       }
       const findCompleted = async () => {
-        const existing = await supabase.from(retryTable).select('id,import_fingerprint')
-          .eq('id', identity.id).eq('user_id', user.id).eq('company_id', companyId!).maybeSingle()
+        const existing = await supabase
+          .from(retryTable)
+          .select('id,import_fingerprint')
+          .eq('id', identity.id)
+          .eq('user_id', user.id)
+          .eq('company_id', companyId!)
+          .maybeSingle()
         if (existing.error) throw new Error('Could not verify previous import. Please retry.')
         if (existing.data && existing.data.import_fingerprint !== identity.fingerprint)
           throw new Error('This file was already imported with different details. Open the saved item to edit it.')
         return existing.data
       }
-      const replayResult = () => ({ fileId: fileMeta.id, success: true, type: fileMeta.type, id: identity.id, filename: fileMeta.suggestedFilename })
+      const replayResult = () => ({
+        fileId: fileMeta.id,
+        success: true,
+        type: fileMeta.type,
+        id: identity.id,
+        filename: fileMeta.suggestedFilename,
+      })
       try {
-        if (await findCompleted()) { results.push(replayResult()); continue }
+        if (await findCompleted()) {
+          results.push(replayResult())
+          continue
+        }
         if (fileMeta.type === 'document') {
           // Dublettkontroll för dokument (filnamn + storlek)
           const docDuplicate = existingDocuments?.find(
@@ -646,9 +677,11 @@ export async function POST(request: NextRequest) {
                   vat_rate: invoiceData.vatRate,
                   vat_amount: invoiceData.vatAmount,
                   total: invoiceData.total,
+                  status: invoiceData.status === 'sent' ? 'sent' : 'paid',
                   original_pdf_url: attachmentUrl,
                 },
                 p_new_client_name: createdNewClient ? invoiceData.clientName : null,
+                p_gig_ids: invoiceData.gigIds?.length ? invoiceData.gigIds : null,
               })
 
               if (
@@ -694,16 +727,25 @@ export async function POST(request: NextRequest) {
         }
       } catch (error) {
         // A concurrent attempt or lost insert response may already have committed.
-        try { if (await findCompleted()) { results.push(replayResult()); continue } } catch { /* Preserve original failure; never claim an unverified save. */ }
+        try {
+          if (await findCompleted()) {
+            results.push(replayResult())
+            continue
+          }
+        } catch {
+          /* Preserve original failure; never claim an unverified save. */
+        }
         console.error(`Failed to import ${fileMeta.suggestedFilename}:`, error)
         results.push({
           fileId: fileMeta.id,
           success: false,
           type: fileMeta.type,
           filename: fileMeta.suggestedFilename,
-          error: (error as { code?: string })?.code === '23505' && (error as { message?: string }).message?.includes('import_item_identities_pkey')
-            ? 'This import was already processed. Choose the file again if you want to create a new import.'
-            : (error as { message?: string })?.message || 'Unknown error',
+          error:
+            (error as { code?: string })?.code === '23505' &&
+            (error as { message?: string }).message?.includes('import_item_identities_pkey')
+              ? 'This import was already processed. Choose the file again if you want to create a new import.'
+              : (error as { message?: string })?.message || 'Unknown error',
         })
       }
     }

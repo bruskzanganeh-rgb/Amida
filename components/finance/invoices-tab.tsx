@@ -36,12 +36,16 @@ import {
   CheckCircle,
   CheckCircle2,
   MoreHorizontal,
+  Link2,
+  FileUp,
 } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import { CreateInvoiceDialog } from '@/components/invoices/create-invoice-dialog'
 import { SendInvoiceDialog } from '@/components/invoices/send-invoice-dialog'
 import { SendReminderDialog } from '@/components/invoices/send-reminder-dialog'
 import { EditInvoiceDialog } from '@/components/invoices/edit-invoice-dialog'
+import { ExternalInvoiceDialog } from '@/components/invoices/external-invoice-dialog'
+import { LinkGigsDialog } from '@/components/invoices/link-gigs-dialog'
 import { TableSkeleton } from '@/components/skeletons/table-skeleton'
 import { format, differenceInDays } from 'date-fns'
 import { useDateLocale } from '@/lib/hooks/use-date-locale'
@@ -171,6 +175,8 @@ export default function InvoicesTab() {
   const [pdfPreviewInvoiceNumber, setPdfPreviewInvoiceNumber] = useState<number>(0)
   const [pdfPreviewFilename, setPdfPreviewFilename] = useState<string>('')
   const [mobileInvoiceLimit, setMobileInvoiceLimit] = useState(20)
+  const [linkGigsInvoice, setLinkGigsInvoice] = useState<Invoice | null>(null)
+  const [externalInvoiceGigs, setExternalInvoiceGigs] = useState<PendingGig[] | null>(null)
   const supabase = createClient()
   const scrollRef = useRef<HTMLDivElement>(null)
   const [showScrollHint, setShowScrollHint] = useState(true)
@@ -234,7 +240,7 @@ export default function InvoicesTab() {
   const openedEdit = useRef<string | null>(null)
   useEffect(() => {
     if (!requestedEdit || openedEdit.current === requestedEdit || !invoiceData) return
-    const invoice = invoiceData.invoices.find(item => item.id === requestedEdit)
+    const invoice = invoiceData.invoices.find((item) => item.id === requestedEdit)
     if (!invoice) return
     openedEdit.current = requestedEdit
     setSelectedInvoice(invoice)
@@ -406,8 +412,11 @@ export default function InvoicesTab() {
   const { data: upcomingGigs, error: upcomingReadError } = useSWR(
     filterLoaded && filterUserId ? ['upcoming-revenue', filterUserId, shouldFilter] : null,
     async () => {
-      let query = supabase.from('gigs').select('fee, fee_base, currency')
-        .gte('date', localToday()).eq('status', 'accepted')
+      let query = supabase
+        .from('gigs')
+        .select('fee, fee_base, currency')
+        .gte('date', localToday())
+        .eq('status', 'accepted')
       if (shouldFilter) query = query.eq('user_id', filterUserId)
       const { data, error } = await query
       if (error) throw error
@@ -427,7 +436,13 @@ export default function InvoicesTab() {
       if (shouldFilter && filterUserId) q = q.eq('user_id', filterUserId)
       const { data, error } = await q
       if (error) throw error
-      return (data || []) as { date: string; status: string; fee: number | null; fee_base: number | null; currency: string | null }[]
+      return (data || []) as {
+        date: string
+        status: string
+        fee: number | null
+        fee_base: number | null
+        currency: string | null
+      }[]
     },
     { revalidateOnFocus: true, dedupingInterval: 10_000 },
   )
@@ -446,9 +461,20 @@ export default function InvoicesTab() {
     overscan: 5,
   })
 
-  async function downloadInvoicePdf(invoiceId: string, invoiceNumber: number) {
+  // Imported invoices (e.g. sent through a Peppol operator) have no lines to
+  // render from; show the uploaded original instead of a regenerated PDF.
+  async function fetchInvoicePdf(invoiceId: string, imported: boolean): Promise<Response> {
+    if (!imported) return fetch(`/api/invoices/${invoiceId}/pdf`)
+    const meta = await fetch(`/api/invoices/${invoiceId}/original-pdf`)
+    if (!meta.ok) return meta
+    const data = (await meta.json().catch(() => null)) as { url?: string } | null
+    if (!data?.url) throw new Error('Original unavailable')
+    return fetch(data.url)
+  }
+
+  async function downloadInvoicePdf(invoiceId: string, invoiceNumber: number, imported = false) {
     try {
-      const res = await fetch(`/api/invoices/${invoiceId}/pdf`)
+      const res = await fetchInvoicePdf(invoiceId, imported)
       if (!res.ok) throw new Error()
       const disposition = res.headers.get('Content-Disposition') || ''
       const filenameMatch = disposition.match(/filename="?([^"]+)"?/)
@@ -467,14 +493,14 @@ export default function InvoicesTab() {
     }
   }
 
-  async function openPdfPreview(invoiceId: string, invoiceNumber: number) {
+  async function openPdfPreview(invoiceId: string, invoiceNumber: number, imported = false) {
     setPdfPreviewInvoiceNumber(invoiceNumber)
     setPdfPreviewOpen(true)
     setPdfPreviewLoading(true)
     setPdfPreviewData(null)
 
     try {
-      const res = await fetch(`/api/invoices/${invoiceId}/pdf`)
+      const res = await fetchInvoicePdf(invoiceId, imported)
       if (!res.ok) throw new Error()
       const disposition = res.headers.get('Content-Disposition') || ''
       const filenameMatch = disposition.match(/filename="?([^"]+)"?/)
@@ -492,7 +518,11 @@ export default function InvoicesTab() {
 
   async function handleMarkAsSent(invoiceId: string) {
     try {
-      const saved = await confirmedWrite(() => supabase.from('invoices').update({ status: 'sent' }).eq('id', invoiceId).select('id').single(), 'id', invoiceId)
+      const saved = await confirmedWrite(
+        () => supabase.from('invoices').update({ status: 'sent' }).eq('id', invoiceId).select('id').single(),
+        'id',
+        invoiceId,
+      )
       if (!saved) throw new Error('Invoice update not confirmed')
       toast.success(t('markedAsSent'))
       mutateInvoices()
@@ -504,7 +534,8 @@ export default function InvoicesTab() {
   async function markAsPaid(id: string) {
     try {
       const { data, error } = await supabase.rpc('mark_invoice_paid', {
-        p_invoice_id: id, p_paid_date: localToday(),
+        p_invoice_id: id,
+        p_paid_date: localToday(),
       })
       if (error || data !== id) throw new Error('Payment update not confirmed')
       document.dispatchEvent(new Event('gig-status-changed'))
@@ -518,7 +549,17 @@ export default function InvoicesTab() {
 
   async function toggleSentToAccountant(invoice: Invoice) {
     const newValue = invoice.sent_to_accountant_at ? null : new Date().toISOString()
-    const saved = await confirmedWrite(() => supabase.from('invoices').update({ sent_to_accountant_at: newValue }).eq('id', invoice.id).select('id').single(), 'id', invoice.id)
+    const saved = await confirmedWrite(
+      () =>
+        supabase
+          .from('invoices')
+          .update({ sent_to_accountant_at: newValue })
+          .eq('id', invoice.id)
+          .select('id')
+          .single(),
+      'id',
+      invoice.id,
+    )
     if (!saved) {
       toast.error(tToast('statusUpdateError'))
     } else {
@@ -564,9 +605,10 @@ export default function InvoicesTab() {
       const { data, error } = await supabase
         .from('invoices')
         .update({ sent_to_accountant_at: sent ? new Date().toISOString() : null })
-        .in('id', requestedIds).select('id')
-      const confirmedIds = new Set((data || []).map(row => row.id))
-      if (error || requestedIds.some(id => !confirmedIds.has(id))) throw new Error('Incomplete invoice update')
+        .in('id', requestedIds)
+        .select('id')
+      const confirmedIds = new Set((data || []).map((row) => row.id))
+      if (error || requestedIds.some((id) => !confirmedIds.has(id))) throw new Error('Incomplete invoice update')
       toast.success(sent ? tToast('markedSentToAccountant') : tToast('unmarkedSentToAccountant'))
       clearSelection()
     } catch {
@@ -602,12 +644,21 @@ export default function InvoicesTab() {
         {(() => {
           const currentYear = new Date().getFullYear()
           // Invoiced/Paid are event-based (gigs by status), matching analytics.
-          const gigTotals = (rows: { fee: number | null; fee_base: number | null; currency: string | null }[]) => expenseTotals(rows.map(g => ({ amount: g.fee ?? 0, amount_base: g.fee_base, currency: g.currency })), baseCurrency)
-          const yearGigs = (invoicedPaidGigs || []).filter(g => parseLocalDate(g.date).getFullYear() === currentYear)
-          const renderTotals = (totals: { amount: number; currency: string }[], ready: boolean) => ready
-            ? (totals.length ? totals : [{amount: 0, currency: baseCurrency}]).map(row => <span className="block text-lg md:text-xl tabular-nums" key={row.currency}>{row.amount.toLocaleString(formatLocale, { maximumFractionDigits: 2 })} {row.currency || '—'}</span>)
-            : '—'
-          const unpaid = allInvoices.filter(i => i.status === 'sent' || i.status === 'overdue')
+          const gigTotals = (rows: { fee: number | null; fee_base: number | null; currency: string | null }[]) =>
+            expenseTotals(
+              rows.map((g) => ({ amount: g.fee ?? 0, amount_base: g.fee_base, currency: g.currency })),
+              baseCurrency,
+            )
+          const yearGigs = (invoicedPaidGigs || []).filter((g) => parseLocalDate(g.date).getFullYear() === currentYear)
+          const renderTotals = (totals: { amount: number; currency: string }[], ready: boolean) =>
+            ready
+              ? (totals.length ? totals : [{ amount: 0, currency: baseCurrency }]).map((row) => (
+                  <span className="block text-lg md:text-xl tabular-nums" key={row.currency}>
+                    {row.amount.toLocaleString(formatLocale, { maximumFractionDigits: 2 })} {row.currency || '—'}
+                  </span>
+                ))
+              : '—'
+          const unpaid = allInvoices.filter((i) => i.status === 'sent' || i.status === 'overdue')
 
           return (
             <div className="invoice-summary-grid grid grid-cols-2 gap-4 md:grid-cols-4">
@@ -617,7 +668,10 @@ export default function InvoicesTab() {
               />
               <StatCard
                 label={t('paidGigsYear', { year: currentYear })}
-                value={renderTotals(gigTotals(yearGigs.filter(g => g.status === 'paid')), !!invoicedPaidGigs && !incomeReadError)}
+                value={renderTotals(
+                  gigTotals(yearGigs.filter((g) => g.status === 'paid')),
+                  !!invoicedPaidGigs && !incomeReadError,
+                )}
               />
               <StatCard
                 label={t('unpaidExcludingVat')}
@@ -646,17 +700,31 @@ export default function InvoicesTab() {
                       <ClipboardList className="h-5 w-5" />
                       {t('toInvoiceCount', { count: pendingGigs.length })}
                     </CardTitle>
-                    {selectedPendingGigIds.size > 1 && allSameClient && (
-                      <Button
-                        onClick={() => {
-                          setSelectedGigForInvoice(null)
-                          setShowCreateDialog(true)
-                        }}
-                      >
-                        <FileText className="h-4 w-4 mr-1" />
-                        {t('collectiveInvoiceCount', { count: selectedPendingGigIds.size })}
-                      </Button>
-                    )}
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      {selectedPendingGigIds.size > 1 && allSameClient && (
+                        <Button
+                          variant="outline"
+                          onClick={() =>
+                            setExternalInvoiceGigs(pendingGigs.filter((g) => selectedPendingGigIds.has(g.id)))
+                          }
+                          title={t('external.hint')}
+                        >
+                          <FileUp className="h-4 w-4 mr-1" />
+                          {t('external.buttonCount', { count: selectedPendingGigIds.size })}
+                        </Button>
+                      )}
+                      {selectedPendingGigIds.size > 1 && allSameClient && (
+                        <Button
+                          onClick={() => {
+                            setSelectedGigForInvoice(null)
+                            setShowCreateDialog(true)
+                          }}
+                        >
+                          <FileText className="h-4 w-4 mr-1" />
+                          {t('collectiveInvoiceCount', { count: selectedPendingGigIds.size })}
+                        </Button>
+                      )}
+                    </div>
                     {selectedPendingGigIds.size > 1 && !allSameClient && (
                       <p className="text-sm text-amber-700 dark:text-amber-400">{t('sameClientRequired')}</p>
                     )}
@@ -723,18 +791,29 @@ export default function InvoicesTab() {
                             )}
                           </TableCell>
                           <TableCell className="text-right">
-                            <Button
-                              size="sm"
-                              onClick={() => {
-                                setSelectedGigForInvoice(gig)
-                                setSelectedPendingGigIds(new Set())
-                                setShowCreateDialog(true)
-                              }}
-                              title={t('createInvoice')}
-                            >
-                              <FileText className="h-4 w-4 xl:mr-1" />
-                              <span className="hidden xl:inline">{t('createInvoice')}</span>
-                            </Button>
+                            <div className="flex items-center justify-end gap-1">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setExternalInvoiceGigs([gig])}
+                                title={t('external.hint')}
+                                aria-label={t('external.button')}
+                              >
+                                <FileUp className="h-4 w-4" />
+                              </Button>
+                              <Button
+                                size="sm"
+                                onClick={() => {
+                                  setSelectedGigForInvoice(gig)
+                                  setSelectedPendingGigIds(new Set())
+                                  setShowCreateDialog(true)
+                                }}
+                                title={t('createInvoice')}
+                              >
+                                <FileText className="h-4 w-4 xl:mr-1" />
+                                <span className="hidden xl:inline">{t('createInvoice')}</span>
+                              </Button>
+                            </div>
                           </TableCell>
                         </TableRow>
                       ))}
@@ -885,7 +964,7 @@ export default function InvoicesTab() {
                         </div>
                         <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                           {/* Primary contextual action */}
-                          {invoice.status === 'overdue' ? (
+                          {invoice.status === 'overdue' && !invoice.imported_from_pdf ? (
                             <Button
                               variant="ghost"
                               size="icon"
@@ -899,7 +978,7 @@ export default function InvoicesTab() {
                             >
                               <Bell className="h-5 w-5" />
                             </Button>
-                          ) : invoice.status !== 'sent' && invoice.status !== 'paid' ? (
+                          ) : invoice.status !== 'sent' && invoice.status !== 'paid' && !invoice.imported_from_pdf ? (
                             <Button
                               variant="ghost"
                               size="icon"
@@ -913,7 +992,8 @@ export default function InvoicesTab() {
                             >
                               <Mail className="h-5 w-5" />
                             </Button>
-                          ) : invoice.status === 'sent' ? (
+                          ) : invoice.status === 'sent' ||
+                            (invoice.imported_from_pdf && invoice.status === 'overdue') ? (
                             <Button
                               variant="ghost"
                               size="icon"
@@ -939,11 +1019,19 @@ export default function InvoicesTab() {
                               </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
-                              <DropdownMenuItem onClick={() => openPdfPreview(invoice.id, invoice.invoice_number)}>
+                              <DropdownMenuItem
+                                onClick={() =>
+                                  openPdfPreview(invoice.id, invoice.invoice_number, invoice.imported_from_pdf)
+                                }
+                              >
                                 <Eye className="mr-2 h-4 w-4" />
                                 {t('previewPdf')}
                               </DropdownMenuItem>
-                              <DropdownMenuItem onClick={() => downloadInvoicePdf(invoice.id, invoice.invoice_number)}>
+                              <DropdownMenuItem
+                                onClick={() =>
+                                  downloadInvoicePdf(invoice.id, invoice.invoice_number, invoice.imported_from_pdf)
+                                }
+                              >
                                 <Download className="mr-2 h-4 w-4" />
                                 {tc('download')}
                               </DropdownMenuItem>
@@ -967,19 +1055,24 @@ export default function InvoicesTab() {
                                     {t('markAsSent')}
                                   </DropdownMenuItem>
                                 )}
-                              {(invoice.status === 'sent' ||
-                                invoice.status === 'paid' ||
-                                invoice.status === 'overdue') && (
-                                <DropdownMenuItem
-                                  onClick={() => {
-                                    setSelectedInvoice(invoice)
-                                    setShowSendDialog(true)
-                                  }}
-                                >
-                                  <Mail className="mr-2 h-4 w-4" />
-                                  {t('resendInvoice')}
-                                </DropdownMenuItem>
-                              )}
+                              <DropdownMenuItem onClick={() => setLinkGigsInvoice(invoice)}>
+                                <Link2 className="mr-2 h-4 w-4" />
+                                {t('linkEvents.menu')}
+                              </DropdownMenuItem>
+                              {!invoice.imported_from_pdf &&
+                                (invoice.status === 'sent' ||
+                                  invoice.status === 'paid' ||
+                                  invoice.status === 'overdue') && (
+                                  <DropdownMenuItem
+                                    onClick={() => {
+                                      setSelectedInvoice(invoice)
+                                      setShowSendDialog(true)
+                                    }}
+                                  >
+                                    <Mail className="mr-2 h-4 w-4" />
+                                    {t('resendInvoice')}
+                                  </DropdownMenuItem>
+                                )}
                               <DropdownMenuItem
                                 className="text-destructive"
                                 onClick={() => confirmDeleteInvoice(invoice)}
@@ -1149,7 +1242,9 @@ export default function InvoicesTab() {
                                   <Button
                                     variant="ghost"
                                     size="sm"
-                                    onClick={() => openPdfPreview(invoice.id, invoice.invoice_number)}
+                                    onClick={() =>
+                                      openPdfPreview(invoice.id, invoice.invoice_number, invoice.imported_from_pdf)
+                                    }
                                     title={t('previewPdf')}
                                   >
                                     <Eye className="h-4 w-4" />
@@ -1157,12 +1252,14 @@ export default function InvoicesTab() {
                                   <Button
                                     variant="ghost"
                                     size="sm"
-                                    onClick={() => downloadInvoicePdf(invoice.id, invoice.invoice_number)}
+                                    onClick={() =>
+                                      downloadInvoicePdf(invoice.id, invoice.invoice_number, invoice.imported_from_pdf)
+                                    }
                                     title={tc('download')}
                                   >
                                     <Download className="h-4 w-4" />
                                   </Button>
-                                  {invoice.status === 'overdue' ? (
+                                  {invoice.status === 'overdue' && !invoice.imported_from_pdf ? (
                                     <Button
                                       variant="ghost"
                                       size="sm"
@@ -1175,7 +1272,9 @@ export default function InvoicesTab() {
                                     >
                                       <Bell className="h-4 w-4" />
                                     </Button>
-                                  ) : invoice.status !== 'sent' && invoice.status !== 'paid' ? (
+                                  ) : invoice.status !== 'sent' &&
+                                    invoice.status !== 'paid' &&
+                                    !invoice.imported_from_pdf ? (
                                     <Button
                                       variant="ghost"
                                       size="sm"
@@ -1209,19 +1308,24 @@ export default function InvoicesTab() {
                                             {t('markAsSent')}
                                           </DropdownMenuItem>
                                         )}
-                                      {(invoice.status === 'sent' ||
-                                        invoice.status === 'paid' ||
-                                        invoice.status === 'overdue') && (
-                                        <DropdownMenuItem
-                                          onClick={() => {
-                                            setSelectedInvoice(invoice)
-                                            setShowSendDialog(true)
-                                          }}
-                                        >
-                                          <Mail className="mr-2 h-4 w-4" />
-                                          {t('resendInvoice')}
-                                        </DropdownMenuItem>
-                                      )}
+                                      <DropdownMenuItem onClick={() => setLinkGigsInvoice(invoice)}>
+                                        <Link2 className="mr-2 h-4 w-4" />
+                                        {t('linkEvents.menu')}
+                                      </DropdownMenuItem>
+                                      {!invoice.imported_from_pdf &&
+                                        (invoice.status === 'sent' ||
+                                          invoice.status === 'paid' ||
+                                          invoice.status === 'overdue') && (
+                                          <DropdownMenuItem
+                                            onClick={() => {
+                                              setSelectedInvoice(invoice)
+                                              setShowSendDialog(true)
+                                            }}
+                                          >
+                                            <Mail className="mr-2 h-4 w-4" />
+                                            {t('resendInvoice')}
+                                          </DropdownMenuItem>
+                                        )}
                                       <DropdownMenuItem
                                         className="text-destructive"
                                         onClick={() => confirmDeleteInvoice(invoice)}
@@ -1262,6 +1366,29 @@ export default function InvoicesTab() {
           </CardContent>
         </Card>
 
+        <ExternalInvoiceDialog
+          gigs={externalInvoiceGigs}
+          onOpenChange={(open) => {
+            if (!open) setExternalInvoiceGigs(null)
+          }}
+          onSuccess={() => {
+            mutateInvoices()
+            mutatePendingGigs()
+            setSelectedPendingGigIds(new Set())
+            document.dispatchEvent(new Event('gig-status-changed'))
+          }}
+        />
+        <LinkGigsDialog
+          invoice={linkGigsInvoice}
+          onOpenChange={(open) => {
+            if (!open) setLinkGigsInvoice(null)
+          }}
+          onSuccess={() => {
+            mutateInvoices()
+            mutatePendingGigs()
+            document.dispatchEvent(new Event('gig-status-changed'))
+          }}
+        />
         <CreateInvoiceDialog
           open={showCreateDialog}
           onOpenChange={(open) => {

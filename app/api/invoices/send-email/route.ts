@@ -36,11 +36,23 @@ export async function POST(request: NextRequest) {
     const serviceSupabase = createAdminClient()
     // A server-generated id cannot survive a lost response from an old client.
     const requestId = body.requestId
-    if (requestId === undefined || requestId === null || requestId === '') return NextResponse.json({
-      error:'This page is out of date. Copy your message and reload Amida before sending. No email was sent.',
-      code:'CLIENT_UPDATE_REQUIRED',notStarted:true,
-    },{status:400})
-    if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) return NextResponse.json({error:'Invalid request identity. No email was sent.',notStarted:true,code:'INVALID_REQUEST_ID'},{status:400})
+    if (requestId === undefined || requestId === null || requestId === '')
+      return NextResponse.json(
+        {
+          error: 'This page is out of date. Copy your message and reload Amida before sending. No email was sent.',
+          code: 'CLIENT_UPDATE_REQUIRED',
+          notStarted: true,
+        },
+        { status: 400 },
+      )
+    if (
+      typeof requestId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)
+    )
+      return NextResponse.json(
+        { error: 'Invalid request identity. No email was sent.', notStarted: true, code: 'INVALID_REQUEST_ID' },
+        { status: 400 },
+      )
 
     // Fetch invoice (RLS handles company scoping)
     const { data: invoice, error: fetchError } = await supabase
@@ -52,24 +64,62 @@ export async function POST(request: NextRequest) {
     if (fetchError || !invoice) {
       return NextResponse.json({ error: 'Invoice not found' }, { status: 404 })
     }
+    // Invoices imported from a PDF were sent outside Amida (e.g. via Peppol) and
+    // have no lines to render; Amida must never email them or remind about them.
+    if (invoice.imported_from_pdf) {
+      return NextResponse.json(
+        {
+          error: 'This invoice was sent outside Amida and cannot be emailed from here. No email was sent.',
+          notStarted: true,
+          code: 'EXTERNAL_INVOICE',
+        },
+        { status: 409 },
+      )
+    }
 
     const previous = await findMailRequest(serviceSupabase, requestId, user.id, invoiceId, 'invoice')
-    const inputHash = body.resume === true && previous ? previous.inputHash : mailInputHash(to, subject, message || '', attachmentUrls || [])
+    const inputHash =
+      body.resume === true && previous
+        ? previous.inputHash
+        : mailInputHash(to, subject, message || '', attachmentUrls || [])
     if (previous) {
-      if (previous.inputHash !== inputHash && body.resume !== true) return NextResponse.json({error:'An earlier email is pending. Resume it before changing the message.',deliveryUnknown:true,requestId},{status:409})
+      if (previous.inputHash !== inputHash && body.resume !== true)
+        return NextResponse.json(
+          {
+            error: 'An earlier email is pending. Resume it before changing the message.',
+            deliveryUnknown: true,
+            requestId,
+          },
+          { status: 409 },
+        )
       deliveryAttempted = true
-      const recovered = await deliverMailRequest({db:serviceSupabase,id:requestId,userId:user.id,invoiceId,kind:'invoice',inputHash:previous.inputHash,payload:null})
-      return NextResponse.json(recovered.body,{status:recovered.status})
+      const recovered = await deliverMailRequest({
+        db: serviceSupabase,
+        id: requestId,
+        userId: user.id,
+        invoiceId,
+        kind: 'invoice',
+        inputHash: previous.inputHash,
+        payload: null,
+      })
+      return NextResponse.json(recovered.body, { status: recovered.status })
     }
-    if (body.resume === true) return NextResponse.json({error:'No previous send was found. Review the email before sending.',notStarted:true},{status:404})
+    if (body.resume === true)
+      return NextResponse.json(
+        { error: 'No previous send was found. Review the email before sending.', notStarted: true },
+        { status: 404 },
+      )
     const { allowed, current, limit } = await checkUsageLimit(user.id, 'email_send')
-    if (!allowed) return NextResponse.json({error:`Email limit reached (${current}/${limit} this month). Upgrade to send more.`},{status:403})
+    if (!allowed)
+      return NextResponse.json(
+        { error: `Email limit reached (${current}/${limit} this month). Upgrade to send more.` },
+        { status: 403 },
+      )
 
     // Get subscription for branding check
     const { plan: effectivePlan } = await getEffectiveSubscription(user.id)
 
-    const isPaidPlan =
-      effectivePlan === 'pro' || effectivePlan === 'team'
+    const isPaidPlan = effectivePlan === 'pro' || effectivePlan === 'team'
 
     // Fetch company info from companies table
     const { data: membership } = await supabase
@@ -154,7 +204,9 @@ export async function POST(request: NextRequest) {
     ]
 
     await authorizeEmailAttachments(supabase, invoice, attachmentUrls)
-    fileAttachments.push(...await loadEmailAttachments(attachmentUrls, process.env.NEXT_PUBLIC_SUPABASE_URL, supabase))
+    fileAttachments.push(
+      ...(await loadEmailAttachments(attachmentUrls, process.env.NEXT_PUBLIC_SUPABASE_URL, supabase)),
+    )
 
     const htmlBody = invoiceMessageHtml(message)
 
@@ -176,15 +228,28 @@ export async function POST(request: NextRequest) {
 
     deliveryAttempted = true
     const outcome = await deliverMailRequest({
-      db:serviceSupabase,id:requestId,userId:user.id,invoiceId,kind:'invoice',inputHash,
-      payload:{
-        from:fromAddress,replyTo:user.email || undefined,to:[to],bcc:company.invoice_bcc_email?.trim() || undefined,
-        subject,text:message || '',html:htmlBody,
-        attachments:fileAttachments.map(a=>({filename:a.filename,content:a.content.toString('base64'),contentType:a.contentType})),
+      db: serviceSupabase,
+      id: requestId,
+      userId: user.id,
+      invoiceId,
+      kind: 'invoice',
+      inputHash,
+      payload: {
+        from: fromAddress,
+        replyTo: user.email || undefined,
+        to: [to],
+        bcc: company.invoice_bcc_email?.trim() || undefined,
+        subject,
+        text: message || '',
+        html: htmlBody,
+        attachments: fileAttachments.map((a) => ({
+          filename: a.filename,
+          content: a.content.toString('base64'),
+          contentType: a.contentType,
+        })),
       },
     })
-    return NextResponse.json(outcome.body,{status:outcome.status})
-
+    return NextResponse.json(outcome.body, { status: outcome.status })
   } catch (error) {
     console.error('Send email error:', error)
     if (deliveryAttempted) return NextResponse.json({ deliveryUnknown: true }, { status: 502 })

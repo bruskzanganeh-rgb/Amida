@@ -106,6 +106,7 @@ type InvoiceData = {
   total: number
   clientMatch?: ClientMatchResult
   selectedClientId?: string | null
+  status?: 'sent' | 'paid'
 }
 
 type ImportResult = {
@@ -119,6 +120,7 @@ type ImportResult = {
 }
 
 import { EXPENSE_CATEGORIES, categoryLabelStatic } from '@/lib/expenses/categories'
+import { localToday } from '@/lib/dates'
 
 const currencies = ['SEK', 'EUR', 'USD', 'GBP', 'DKK', 'NOK']
 
@@ -221,8 +223,8 @@ export default function ImportPage() {
   // Beräkna statistik
   const analyzedFiles = files.filter((f) => f.status === 'done')
   const completedIds = completedImportIds(importResults)
-  const failedImportCount = importResults.filter(result => !result.success && !result.skippedAsDuplicate).length
-  const hasUnsavedFiles = files.some(file => !completedIds.has(file.id))
+  const failedImportCount = importResults.filter((result) => !result.success && !result.skippedAsDuplicate).length
+  const hasUnsavedFiles = files.some((file) => !completedIds.has(file.id))
   const navigationGuard = useNavigationGuard({ enabled: hasUnsavedFiles })
 
   const selectedFiles = files.filter((f) => f.selected && f.status === 'done' && !completedIds.has(f.id))
@@ -272,8 +274,8 @@ export default function ImportPage() {
       }))
 
       setFiles(newFiles)
-      const rejected = Array.from(selectedFiles).filter(file => !validFiles.includes(file))
-      setError(rejected.length ? t('filesNotSelected', { files: rejected.map(file => file.name).join(', ') }) : null)
+      const rejected = Array.from(selectedFiles).filter((file) => !validFiles.includes(file))
+      setError(rejected.length ? t('filesNotSelected', { files: rejected.map((file) => file.name).join(', ') }) : null)
     },
     [t],
   )
@@ -367,6 +369,11 @@ export default function ImportPage() {
                         ? result.clientMatch.clientId
                         : undefined,
                   }
+                }
+                // Not yet due = most likely just sent (e.g. through a Peppol operator), so keep it unpaid.
+                if (result.type === 'invoice') {
+                  const due = result.data.dueDate
+                  finalData = { ...finalData, status: due && due >= localToday() ? 'sent' : 'paid' }
                 }
 
                 return {
@@ -571,11 +578,19 @@ export default function ImportPage() {
 
   function reviewManualDocuments() {
     if (analyzing || importing) return
-    setFiles(previous => previous.map(file => ({
-      ...file, type: 'document', status: 'done', selected: true, manual: true,
-      data: { category: 'other', description: '', documentDate: null },
-      suggestedFilename: file.file.name, confidence: 0, error: undefined,
-    })))
+    setFiles((previous) =>
+      previous.map((file) => ({
+        ...file,
+        type: 'document',
+        status: 'done',
+        selected: true,
+        manual: true,
+        data: { category: 'other', description: '', documentDate: null },
+        suggestedFilename: file.file.name,
+        confidence: 0,
+        error: undefined,
+      })),
+    )
     setError(null)
     setCurrentStep('review')
   }
@@ -623,7 +638,11 @@ export default function ImportPage() {
         formData.append('skipDuplicates', 'false')
 
         chunk.forEach((f) => {
-          formData.append(`file_${f.id}`, f.file, f.type === 'document' ? documentFilename(f.suggestedFilename, f.file.name) : f.file.name)
+          formData.append(
+            `file_${f.id}`,
+            f.file,
+            f.type === 'document' ? documentFilename(f.suggestedFilename, f.file.name) : f.file.name,
+          )
         })
 
         const response = await fetch('/api/import/batch', {
@@ -638,14 +657,17 @@ export default function ImportPage() {
           throw new Error(result?.error || t('importServerError', { status: response.status || 0 }))
         }
 
-        const inspected = inspectImportResults(result.results, chunk.map(file => file.id))
+        const inspected = inspectImportResults(
+          result.results,
+          chunk.map((file) => file.id),
+        )
         const chunkResults = inspected.acknowledged
         allResults = mergeImportResults(allResults, chunkResults)
         // Retain every acknowledged result even if a later request fails.
         // Successfully saved/skipped files must not be sent again on retry.
         setImportResults([...allResults])
         const finishedIds = completedImportIds(chunkResults)
-        setFiles(previous => previous.map(file => finishedIds.has(file.id) ? { ...file, selected: false } : file))
+        setFiles((previous) => previous.map((file) => (finishedIds.has(file.id) ? { ...file, selected: false } : file)))
         if (!inspected.complete) throw new Error(t('importUnconfirmed'))
       }
 
@@ -666,7 +688,9 @@ export default function ImportPage() {
     } catch (err) {
       // A transport failure can happen after the server committed the import.
       // Do not imply that nothing was saved or encourage a blind retry.
-      setError(err instanceof TypeError ? t('importUnconfirmed') : err instanceof Error ? err.message : t('importFailed'))
+      setError(
+        err instanceof TypeError ? t('importUnconfirmed') : err instanceof Error ? err.message : t('importFailed'),
+      )
     } finally {
       setImporting(false)
     }
@@ -689,25 +713,50 @@ export default function ImportPage() {
 
   return (
     <div className="container mx-auto py-8 space-y-8 max-w-5xl">
-      <ConfirmDialog open={navigationGuard.active} onOpenChange={open => { if (!open) navigationGuard.reject() }}
-        title={t('discardImportTitle')} description={t(importing || analyzing ? 'importInProgressLeave' : 'discardImportDescription')}
-        cancelLabel={t('keepReviewing')} confirmLabel={t('discardImport')}
+      <ConfirmDialog
+        open={navigationGuard.active}
+        onOpenChange={(open) => {
+          if (!open) navigationGuard.reject()
+        }}
+        title={t('discardImportTitle')}
+        description={t(importing || analyzing ? 'importInProgressLeave' : 'discardImportDescription')}
+        cancelLabel={t('keepReviewing')}
+        confirmLabel={t('discardImport')}
         confirmDisabled={importing || analyzing}
-        variant="destructive" onConfirm={navigationGuard.accept} />
-      <ConfirmDialog open={confirmReset} onOpenChange={setConfirmReset}
-        title={t('discardImportTitle')} description={t('discardImportDescription')}
-        cancelLabel={t('keepReviewing')} confirmLabel={t('discardImport')}
-        variant="destructive" onConfirm={resetImport} />
+        variant="destructive"
+        onConfirm={navigationGuard.accept}
+      />
+      <ConfirmDialog
+        open={confirmReset}
+        onOpenChange={setConfirmReset}
+        title={t('discardImportTitle')}
+        description={t('discardImportDescription')}
+        cancelLabel={t('keepReviewing')}
+        confirmLabel={t('discardImport')}
+        variant="destructive"
+        onConfirm={resetImport}
+      />
       <ol className="flex items-center justify-center gap-3 px-1 sm:gap-6">
         {[
           { step: 'select', label: t('selectFiles') },
           { step: 'review', label: t('review') },
           { step: 'complete', label: t('done') },
         ].map((item, index) => (
-          <li key={item.step} aria-current={currentStep === item.step ? 'step' : undefined}
-            className={`flex min-w-0 items-center gap-1.5 text-xs sm:text-sm ${currentStep === item.step ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}>
-            <span aria-hidden="true" className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${currentStep === item.step ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
-              {(currentStep === 'complete' && item.step !== 'complete') || (currentStep === 'review' && item.step === 'select') ? <CheckCircle2 className="h-4 w-4" /> : index + 1}
+          <li
+            key={item.step}
+            aria-current={currentStep === item.step ? 'step' : undefined}
+            className={`flex min-w-0 items-center gap-1.5 text-xs sm:text-sm ${currentStep === item.step ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}
+          >
+            <span
+              aria-hidden="true"
+              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${currentStep === item.step ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}
+            >
+              {(currentStep === 'complete' && item.step !== 'complete') ||
+              (currentStep === 'review' && item.step === 'select') ? (
+                <CheckCircle2 className="h-4 w-4" />
+              ) : (
+                index + 1
+              )}
             </span>
             {item.label}
           </li>
@@ -726,7 +775,7 @@ export default function ImportPage() {
         <Card className="overflow-hidden">
           <CardContent className="p-0">
             <div
-              onDrop={event => {
+              onDrop={(event) => {
                 if (analyzing) event.preventDefault()
                 else handleDrop(event)
               }}
@@ -734,10 +783,13 @@ export default function ImportPage() {
               onDragLeave={handleDragLeave}
               className={isDragging && !analyzing ? 'bg-primary/5' : undefined}
             >
-              <button type="button" disabled={analyzing}
+              <button
+                type="button"
+                disabled={analyzing}
                 aria-describedby="import-file-formats"
                 onClick={() => fileInputRef.current?.click()}
-                className="flex w-full items-center justify-center gap-2 rounded-lg px-4 py-4 font-medium hover:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2">
+                className="flex w-full items-center justify-center gap-2 rounded-lg px-4 py-4 font-medium hover:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2"
+              >
                 <Upload aria-hidden="true" className="h-5 w-5" />
                 {t(files.length ? 'changeFileSelection' : 'selectFiles')}
               </button>
@@ -745,9 +797,14 @@ export default function ImportPage() {
                 <span className="hidden sm:inline">{t('dragAndDropFiles')}. </span>
                 {t('fileFormatsWithSize')}
               </p>
-              <input ref={fileInputRef} type="file" multiple disabled={analyzing}
-                accept={ALLOWED_RECEIPT_EXTENSIONS} className="hidden"
-                onChange={event => {
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                disabled={analyzing}
+                accept={ALLOWED_RECEIPT_EXTENSIONS}
+                className="hidden"
+                onChange={(event) => {
                   if (event.target.files?.length) handleFileSelect(event.target.files)
                   event.target.value = ''
                 }}
@@ -767,19 +824,19 @@ export default function ImportPage() {
                     )}
                   </div>
                   <div className="flex flex-col gap-2">
-                  <Button onClick={analyzeFiles} disabled={analyzing} size="lg">
-                    {analyzing ? (
-                      <>
-                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                        {t('analyzing')} {analyzeProgress}%
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="mr-2 h-4 w-4" />
-                        {t('analyzeWithAI')}
-                      </>
-                    )}
-                  </Button>
+                    <Button onClick={analyzeFiles} disabled={analyzing} size="lg">
+                      {analyzing ? (
+                        <>
+                          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                          {t('analyzing')} {analyzeProgress}%
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="mr-2 h-4 w-4" />
+                          {t('analyzeWithAI')}
+                        </>
+                      )}
+                    </Button>
                     <Button variant="ghost" onClick={reviewManualDocuments} disabled={analyzing || importing}>
                       {t('attachDocumentsManually')}
                     </Button>
@@ -876,7 +933,9 @@ export default function ImportPage() {
                         </SelectContent>
                       </Select>
 
-                      <span className="text-sm font-medium break-words min-w-0 basis-full sm:basis-auto sm:flex-1">{file.file.name}</span>
+                      <span className="text-sm font-medium break-words min-w-0 basis-full sm:basis-auto sm:flex-1">
+                        {file.file.name}
+                      </span>
 
                       <div className="flex items-center gap-2">
                         {/* Confidence badge */}
@@ -884,15 +943,19 @@ export default function ImportPage() {
                           className={`
                         text-xs px-2 py-0.5 rounded-full
                         ${
-                          file.manual ? 'bg-muted text-muted-foreground' : file.confidence >= 0.9
-                            ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
-                            : file.confidence >= 0.7
-                              ? 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
-                              : 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
+                          file.manual
+                            ? 'bg-muted text-muted-foreground'
+                            : file.confidence >= 0.9
+                              ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
+                              : file.confidence >= 0.7
+                                ? 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
+                                : 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
                         }
                       `}
                         >
-                          {file.manual ? t('manualDocument') : `${Math.round(file.confidence * 100)}% ${t('confident')}`}
+                          {file.manual
+                            ? t('manualDocument')
+                            : `${Math.round(file.confidence * 100)}% ${t('confident')}`}
                         </span>
 
                         {/* Historical data badge */}
@@ -1129,14 +1192,33 @@ export default function ImportPage() {
                     ) : file.type === 'document' ? (
                       <div className="grid grid-cols-1 md:grid-cols-[200px_1fr] gap-3 md:ml-8">
                         <div>
-                          <label htmlFor={`document-date-${file.id}`} className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">{td('documentDate')}</label>
-                          <Input id={`document-date-${file.id}`} type="date" value={(file.data as DocumentData).documentDate || ''}
-                            onChange={event => updateFileData(file.id, { documentDate: event.target.value || null })} className="h-9 mt-1" />
+                          <label
+                            htmlFor={`document-date-${file.id}`}
+                            className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium"
+                          >
+                            {td('documentDate')}
+                          </label>
+                          <Input
+                            id={`document-date-${file.id}`}
+                            type="date"
+                            value={(file.data as DocumentData).documentDate || ''}
+                            onChange={(event) => updateFileData(file.id, { documentDate: event.target.value || null })}
+                            className="h-9 mt-1"
+                          />
                         </div>
                         <div>
-                          <label htmlFor={`document-name-${file.id}`} className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">{td('fileName')}</label>
-                          <Input id={`document-name-${file.id}`} value={file.suggestedFilename}
-                            onChange={event => updateFile(file.id, { suggestedFilename: event.target.value })} className="h-9 mt-1" />
+                          <label
+                            htmlFor={`document-name-${file.id}`}
+                            className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium"
+                          >
+                            {td('fileName')}
+                          </label>
+                          <Input
+                            id={`document-name-${file.id}`}
+                            value={file.suggestedFilename}
+                            onChange={(event) => updateFile(file.id, { suggestedFilename: event.target.value })}
+                            className="h-9 mt-1"
+                          />
                         </div>
                         <div>
                           <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
@@ -1172,7 +1254,7 @@ export default function ImportPage() {
                         </div>
                       </div>
                     ) : (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 md:ml-8">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 md:ml-8">
                         <div>
                           <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
                             {ti('invoiceNumberShort')}
@@ -1234,6 +1316,23 @@ export default function ImportPage() {
                             className="h-9 mt-1 font-mono"
                           />
                         </div>
+                        <div>
+                          <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
+                            {ti('statusLabel')}
+                          </label>
+                          <Select
+                            value={(file.data as InvoiceData).status || 'paid'}
+                            onValueChange={(v) => updateFileData(file.id, { status: v as 'sent' | 'paid' })}
+                          >
+                            <SelectTrigger className="h-9 mt-1">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="sent">{ti('status.sent')}</SelectItem>
+                              <SelectItem value="paid">{ti('status.paid')}</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1286,22 +1385,28 @@ export default function ImportPage() {
           <CardContent className="pt-12 pb-8">
             {/* Success animation */}
             <div className="relative inline-flex mb-6">
-              {failedImportCount > 0 ? <AlertTriangle className="h-12 w-12 text-amber-600" /> : <>
-              <div className="w-20 h-20 rounded-full bg-green-100 dark:bg-green-900/30 flex items-center justify-center">
-                <CheckCircle2 className="h-10 w-10 text-green-500" />
-              </div>
-              <div className="absolute -top-1 -right-1 w-6 h-6 rounded-full bg-green-500 flex items-center justify-center animate-bounce">
-                <Sparkles className="h-3 w-3 text-white" />
-              </div>
-              </>}
+              {failedImportCount > 0 ? (
+                <AlertTriangle className="h-12 w-12 text-amber-600" />
+              ) : (
+                <>
+                  <div className="w-20 h-20 rounded-full bg-green-100 dark:bg-green-900/30 flex items-center justify-center">
+                    <CheckCircle2 className="h-10 w-10 text-green-500" />
+                  </div>
+                  <div className="absolute -top-1 -right-1 w-6 h-6 rounded-full bg-green-500 flex items-center justify-center animate-bounce">
+                    <Sparkles className="h-3 w-3 text-white" />
+                  </div>
+                </>
+              )}
             </div>
 
-            <h2 className="text-2xl font-bold mb-2">{t(failedImportCount > 0 ? 'importNeedsReview' : 'importComplete')}</h2>
+            <h2 className="text-2xl font-bold mb-2">
+              {t(failedImportCount > 0 ? 'importNeedsReview' : 'importComplete')}
+            </h2>
             <p className="text-muted-foreground mb-8">
               {t('importResultSummary', {
                 succeeded: importResults.filter((r) => r.success).length,
                 failed: failedImportCount,
-                skipped: importResults.filter(result => result.skippedAsDuplicate).length,
+                skipped: importResults.filter((result) => result.skippedAsDuplicate).length,
               })}
             </p>
 
@@ -1326,16 +1431,28 @@ export default function ImportPage() {
                   {result.skippedAsDuplicate && (
                     <span className="text-xs text-amber-600 dark:text-amber-400">{t('duplicate')}</span>
                   )}
-                  {result.error && <span className="basis-full break-words text-xs text-red-600 dark:text-red-400">{result.error}</span>}
+                  {result.error && (
+                    <span className="basis-full break-words text-xs text-red-600 dark:text-red-400">
+                      {result.error}
+                    </span>
+                  )}
                 </div>
               ))}
             </div>
 
             {/* Action buttons */}
             <div className="flex flex-wrap justify-center gap-3">
-              {hasUnsavedFiles && <Button onClick={() => { setError(null); setCurrentStep('review') }} size="lg">
-                {t('reviewRemainingFiles')}
-              </Button>}
+              {hasUnsavedFiles && (
+                <Button
+                  onClick={() => {
+                    setError(null)
+                    setCurrentStep('review')
+                  }}
+                  size="lg"
+                >
+                  {t('reviewRemainingFiles')}
+                </Button>
+              )}
               <Button variant={hasUnsavedFiles ? 'outline' : 'default'} onClick={handleReset} size="lg">
                 <Upload className="mr-2 h-4 w-4" />
                 {t('importMore')}
