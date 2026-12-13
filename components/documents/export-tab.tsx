@@ -21,6 +21,66 @@ const currentYear = new Date().getFullYear()
 
 type ExportType = 'expenses' | 'invoices' | 'documents'
 
+type ExportFile = {
+  label: string
+  folder: string
+  zipName: string
+  kind: 'pdf' | 'png' | 'jpg' | 'other'
+  load: () => Promise<ArrayBuffer | null>
+}
+
+// Several downloads at once instead of one by one; low enough not to
+// overwhelm the browser or storage.
+const DOWNLOAD_CONCURRENCY = 4
+
+async function fetchBytes(url: string): Promise<ArrayBuffer | null> {
+  try {
+    const response = await fetch(url)
+    return response.ok ? await response.arrayBuffer() : null
+  } catch {
+    return null
+  }
+}
+
+async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++
+      results[i] = await fn(items[i])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
+}
+
+function fileKind(fileName: string): ExportFile['kind'] {
+  const ext = fileName.split('.').pop()?.toLowerCase() || ''
+  if (ext === 'pdf') return 'pdf'
+  if (ext === 'png') return 'png'
+  if (ext === 'jpg' || ext === 'jpeg') return 'jpg'
+  return 'other'
+}
+
+// Names for a toast: the first few, then how many more.
+function fileList(names: string[], max = 5): string {
+  const shown = names.slice(0, max).join(', ')
+  return names.length > max ? `${shown} +${names.length - max}` : shown
+}
+
+// The standard PDF font only covers Latin-1 (WinAnsi); replace anything else.
+function winAnsiSafe(text: string): string {
+  return text.replace(/[^\x20-\x7E\xA0-\xFF]/g, '?')
+}
+
+function wrapText(text: string, maxChars: number): string[] {
+  if (!text) return ['']
+  const lines: string[] = []
+  for (let i = 0; i < text.length; i += maxChars) lines.push(text.slice(i, i + maxChars))
+  return lines
+}
+
 export default function ExportTab() {
   return (
     <ExportAccountBoundary fallback={<Loader2 className="h-5 w-5 animate-spin" />}>
@@ -158,12 +218,57 @@ function AccountExport() {
       if (!metaRes.ok) return null
       const meta = await metaRes.json().catch(() => null)
       if (!meta?.url) return null
-      const fileRes = await fetch(meta.url)
-      if (!fileRes.ok) return null
-      return await fileRes.arrayBuffer()
+      return await fetchBytes(meta.url)
     } catch {
       return null
     }
+  }
+
+  async function fetchDocumentBytes(filePath: string): Promise<ArrayBuffer | null> {
+    try {
+      const signedUrl = await getDocumentSignedUrl(filePath)
+      return signedUrl ? await fetchBytes(signedUrl) : null
+    } catch {
+      return null
+    }
+  }
+
+  // Invoice PDFs and company documents, in export order (invoices first,
+  // company documents last). Bytes are fetched a few at a time later on.
+  function collectExportFiles(): ExportFile[] {
+    const files: ExportFile[] = []
+    if (selectedTypes.has('invoices')) {
+      for (const invoice of invoicesInRange) {
+        files.push({
+          label: `${td('invoicesFolder')}: ${invoice.invoice_number}`,
+          folder: td('invoicesFolder'),
+          zipName: `Faktura_${invoice.invoice_number}_${invoice.invoice_date}.pdf`,
+          kind: 'pdf',
+          load: () => fetchBytes(`/api/invoices/${invoice.id}/pdf`),
+        })
+        if (invoice.original_pdf_url) {
+          files.push({
+            label: `${td('invoicesFolder')}: ${invoice.invoice_number} (original)`,
+            folder: td('invoicesFolder'),
+            zipName: `Faktura_${invoice.invoice_number}_${invoice.invoice_date}_original.pdf`,
+            kind: 'pdf',
+            load: () => fetchOriginalPdfBytes(invoice.id),
+          })
+        }
+      }
+    }
+    if (selectedTypes.has('documents')) {
+      for (const doc of documentsInRange) {
+        files.push({
+          label: doc.file_name,
+          folder: td('documentsFolder'),
+          zipName: doc.file_name,
+          kind: fileKind(doc.file_name),
+          load: () => fetchDocumentBytes(doc.file_path),
+        })
+      }
+    }
+    return files
   }
 
   async function handleExport(format: 'zip' | 'pdf' | 'pdf-summary') {
@@ -176,29 +281,28 @@ function AccountExport() {
       return
     }
 
-    let incomplete = false
+    // Files we could not download at all. These stop the export: a download
+    // must never silently leave out a selected file.
+    const missing: string[] = []
     const requireComplete = () => {
-      if (incomplete) throw new Error(td('incompleteExport'))
+      if (missing.length) throw new Error(td('incompleteExport', { files: fileList(missing) }))
     }
     setExporting(format)
     try {
       const onlyExpenses =
         selectedTypes.has('expenses') && !selectedTypes.has('invoices') && !selectedTypes.has('documents')
 
+      const expenseParams = (fileFormat: 'pdf' | 'zip') => {
+        const params = new URLSearchParams({ from: fromDate, to: toDate, format: fileFormat, locale: formatLocale })
+        if (format === 'pdf-summary') params.set('skipAttachments', 'true')
+        return params
+      }
+
       // --- PDF exports ---
       if (format === 'pdf' || format === 'pdf-summary') {
         if (onlyExpenses) {
           // Direct expense PDF export (existing API)
-          const params = new URLSearchParams({
-            from: fromDate,
-            to: toDate,
-            format: 'pdf',
-            locale: formatLocale,
-          })
-          if (format === 'pdf-summary') {
-            params.set('skipAttachments', 'true')
-          }
-          const response = await fetch(`/api/expenses/export?${params}`)
+          const response = await fetch(`/api/expenses/export?${expenseParams('pdf')}`)
           if (!response.ok) {
             const errorData = await response.json().catch(() => ({ error: 'Export failed' }))
             throw new Error(errorData.error || t('exportFailed'))
@@ -210,151 +314,110 @@ function AccountExport() {
         }
 
         // Combined PDF — merge multiple sources with pdf-lib
-        const { PDFDocument } = await import('pdf-lib')
+        const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib')
         const mergedPdf = await PDFDocument.create()
+        // Files we downloaded but cannot place inside a PDF (for example a
+        // password-protected PDF). They get a reference page and are named in
+        // a warning; the ZIP export carries the original file.
+        const notEmbedded: string[] = []
 
-        // 1. Add expense PDF
-        if (selectedTypes.has('expenses') && expensesInRange.length > 0) {
-          const params = new URLSearchParams({
-            from: fromDate,
-            to: toDate,
-            format: 'pdf',
-            locale: formatLocale,
+        const addReferencePage = async (name: string) => {
+          const font = await mergedPdf.embedFont(StandardFonts.Helvetica)
+          const page = mergedPdf.addPage([595, 842])
+          const lines = [td('notEmbeddedTitle'), '', name, '', td('notEmbeddedBody')]
+          lines.forEach((line, i) => {
+            for (const [j, part] of wrapText(winAnsiSafe(line), 80).entries()) {
+              page.drawText(part, {
+                x: 50,
+                y: 780 - i * 22 - j * 16,
+                size: i === 0 ? 14 : 11,
+                font,
+                color: i === 0 ? rgb(0.6, 0, 0) : rgb(0.15, 0.15, 0.15),
+              })
+            }
           })
-          if (format === 'pdf-summary') {
-            params.set('skipAttachments', 'true')
-          }
-          const response = await fetch(`/api/expenses/export?${params}`)
-          if (!response.ok) incomplete = true
-          if (response.ok) {
-            const pdfBytes = await response.arrayBuffer()
-            try {
-              const expensePdf = await PDFDocument.load(pdfBytes)
-              const pages = await mergedPdf.copyPages(expensePdf, expensePdf.getPageIndices())
-              pages.forEach((page) => mergedPdf.addPage(page))
-            } catch (e) {
-              incomplete = true
-              console.error('Failed to merge expense PDF:', e)
-            }
+          notEmbedded.push(name)
+        }
+
+        const appendPdf = async (bytes: ArrayBuffer, name: string) => {
+          try {
+            const source = await PDFDocument.load(bytes)
+            const pages = await mergedPdf.copyPages(source, source.getPageIndices())
+            pages.forEach((page) => mergedPdf.addPage(page))
+          } catch (e) {
+            console.error(`Could not merge PDF: ${name}`, e)
+            await addReferencePage(name)
           }
         }
 
-        // 2. Add invoice PDFs (generated + original)
-        if (selectedTypes.has('invoices') && invoicesInRange.length > 0) {
-          for (const invoice of invoicesInRange) {
-            // Generated invoice PDF
-            try {
-              const response = await fetch(`/api/invoices/${invoice.id}/pdf`)
-              if (!response.ok) incomplete = true
-              if (response.ok) {
-                const pdfBytes = await response.arrayBuffer()
-                const invoicePdf = await PDFDocument.load(pdfBytes)
-                const pages = await mergedPdf.copyPages(invoicePdf, invoicePdf.getPageIndices())
-                pages.forEach((page) => mergedPdf.addPage(page))
-              }
-            } catch {
-              incomplete = true
-              console.error(`Failed to fetch invoice PDF: ${invoice.invoice_number}`)
-            }
-            // Original uploaded PDF (if exists)
-            if (invoice.original_pdf_url) {
-              try {
-                const pdfBytes = await fetchOriginalPdfBytes(invoice.id)
-                if (!pdfBytes) incomplete = true
-                if (pdfBytes) {
-                  try {
-                    const originalPdf = await PDFDocument.load(pdfBytes)
-                    const pages = await mergedPdf.copyPages(originalPdf, originalPdf.getPageIndices())
-                    pages.forEach((page) => mergedPdf.addPage(page))
-                  } catch (e) {
-                    incomplete = true
-                    console.error(`Failed to merge original PDF for invoice ${invoice.invoice_number}:`, e)
-                  }
-                }
-              } catch {
-                incomplete = true
-                console.error(`Failed to fetch original PDF: ${invoice.invoice_number}`)
-              }
-            }
+        const appendImage = async (bytes: ArrayBuffer, kind: 'png' | 'jpg', name: string) => {
+          try {
+            const image = kind === 'png' ? await mergedPdf.embedPng(bytes) : await mergedPdf.embedJpg(bytes)
+            const imgPage = mergedPdf.addPage([595, 842])
+            const { width: imgWidth, height: imgHeight } = image.scale(1)
+            const maxWidth = 515
+            const maxHeight = 760
+            const scale = Math.min(maxWidth / imgWidth, maxHeight / imgHeight, 1)
+            imgPage.drawImage(image, {
+              x: 40 + (maxWidth - imgWidth * scale) / 2,
+              y: 40 + (maxHeight - imgHeight * scale) / 2,
+              width: imgWidth * scale,
+              height: imgHeight * scale,
+            })
+          } catch (e) {
+            console.error(`Could not embed image: ${name}`, e)
+            await addReferencePage(name)
           }
         }
 
-        // 3. Add company documents
-        if (selectedTypes.has('documents') && documentsInRange.length > 0) {
-          for (const doc of documentsInRange) {
-            try {
-              const signedUrl = await getDocumentSignedUrl(doc.file_path)
-              if (!signedUrl) {
-                incomplete = true
-                continue
-              }
-              const response = await fetch(signedUrl)
-              if (!response.ok) {
-                incomplete = true
-                continue
-              }
+        // 1. Expenses (summary, plus receipts unless this is the summary format)
+        const files = collectExportFiles()
+        const expensePdfPromise =
+          selectedTypes.has('expenses') && expensesInRange.length > 0
+            ? fetch(`/api/expenses/export?${expenseParams('pdf')}`)
+                .then(async (r) => (r.ok ? r.arrayBuffer() : null))
+                .catch(() => null)
+            : Promise.resolve(undefined)
+        const [expenseBytes, fileBytes] = await Promise.all([
+          expensePdfPromise,
+          mapWithConcurrency(files, DOWNLOAD_CONCURRENCY, (f) => f.load()),
+        ])
 
-              const fileBytes = await response.arrayBuffer()
-              const ext = doc.file_name.split('.').pop()?.toLowerCase() || ''
-              if (!['pdf', 'jpg', 'jpeg', 'png'].includes(ext)) incomplete = true
-
-              if (ext === 'pdf') {
-                try {
-                  const docPdf = await PDFDocument.load(fileBytes)
-                  const pages = await mergedPdf.copyPages(docPdf, docPdf.getPageIndices())
-                  pages.forEach((page) => mergedPdf.addPage(page))
-                } catch (e) {
-                  incomplete = true
-                  console.error(`Failed to merge document PDF: ${doc.file_name}`, e)
-                }
-              } else if (['jpg', 'jpeg', 'png'].includes(ext)) {
-                // Embed image as a PDF page
-                try {
-                  const image =
-                    ext === 'png' ? await mergedPdf.embedPng(fileBytes) : await mergedPdf.embedJpg(fileBytes)
-                  const imgPage = mergedPdf.addPage([595, 842])
-                  const { width: imgWidth, height: imgHeight } = image.scale(1)
-                  const maxWidth = 515
-                  const maxHeight = 760
-                  const scale = Math.min(maxWidth / imgWidth, maxHeight / imgHeight, 1)
-                  imgPage.drawImage(image, {
-                    x: 40 + (maxWidth - imgWidth * scale) / 2,
-                    y: 40 + (maxHeight - imgHeight * scale) / 2,
-                    width: imgWidth * scale,
-                    height: imgHeight * scale,
-                  })
-                } catch (e) {
-                  incomplete = true
-                  console.error(`Failed to embed image: ${doc.file_name}`, e)
-                }
-              }
-            } catch {
-              incomplete = true
-              console.error(`Failed to fetch document: ${doc.file_name}`)
-            }
-          }
-        }
-
+        if (expenseBytes === null) missing.push(td('expensesFolder'))
+        files.forEach((f, i) => {
+          if (!fileBytes[i]) missing.push(f.label)
+        })
         requireComplete()
+
+        if (expenseBytes) await appendPdf(expenseBytes, td('expensesFolder'))
+
+        // 2. Invoices, then 3. company documents last
+        for (const [i, file] of files.entries()) {
+          const bytes = fileBytes[i]!
+          if (file.kind === 'pdf') await appendPdf(bytes, file.label)
+          else if (file.kind === 'png' || file.kind === 'jpg') await appendImage(bytes, file.kind, file.label)
+          else await addReferencePage(file.label)
+        }
+
         const finalPdfBytes = await mergedPdf.save()
         downloadBlob(
           new Blob([finalPdfBytes.buffer as ArrayBuffer], { type: 'application/pdf' }),
           `Dokument_${fromDate}_${toDate}.pdf`,
         )
-        toast.success(t('downloadedFile', { format: 'PDF' }))
+        if (notEmbedded.length) {
+          toast.warning(td('partiallyEmbedded', { count: notEmbedded.length, files: fileList(notEmbedded) }), {
+            duration: 15000,
+          })
+        } else {
+          toast.success(t('downloadedFile', { format: 'PDF' }))
+        }
         return
       }
 
       // --- ZIP export ---
       if (onlyExpenses) {
         // Direct expense ZIP
-        const params = new URLSearchParams({
-          from: fromDate,
-          to: toDate,
-          format: 'zip',
-          locale: formatLocale,
-        })
-        const response = await fetch(`/api/expenses/export?${params}`)
+        const response = await fetch(`/api/expenses/export?${expenseParams('zip')}`)
         if (!response.ok) {
           const errorData = await response.json().catch(() => ({ error: 'Export failed' }))
           throw new Error(errorData.error || t('exportFailed'))
@@ -369,91 +432,41 @@ function AccountExport() {
       const JSZip = (await import('jszip')).default
       const zip = new JSZip()
 
-      // Add expenses
-      if (selectedTypes.has('expenses') && expensesInRange.length > 0) {
-        const params = new URLSearchParams({
-          from: fromDate,
-          to: toDate,
-          format: 'zip',
-          locale: formatLocale,
-        })
-        const response = await fetch(`/api/expenses/export?${params}`)
-        if (!response.ok) incomplete = true
-        if (response.ok) {
-          const expenseZipBlob = await response.arrayBuffer()
-          const expenseZip = await JSZip.loadAsync(expenseZipBlob)
-          const folder = zip.folder(td('expensesFolder'))!
-          for (const [name, file] of Object.entries(expenseZip.files)) {
-            if (!file.dir) {
-              const content = await file.async('arraybuffer')
-              folder.file(name, content)
-            }
-          }
-        }
-      }
+      const files = collectExportFiles()
+      const expenseZipPromise =
+        selectedTypes.has('expenses') && expensesInRange.length > 0
+          ? fetch(`/api/expenses/export?${expenseParams('zip')}`)
+              .then(async (r) => (r.ok ? r.arrayBuffer() : null))
+              .catch(() => null)
+          : Promise.resolve(undefined)
+      const [expenseZipBytes, fileBytes] = await Promise.all([
+        expenseZipPromise,
+        mapWithConcurrency(files, DOWNLOAD_CONCURRENCY, (f) => f.load()),
+      ])
 
-      // Add invoices as PDFs (generated + original)
-      if (selectedTypes.has('invoices') && invoicesInRange.length > 0) {
-        const folder = zip.folder(td('invoicesFolder'))!
-        for (const invoice of invoicesInRange) {
-          try {
-            const response = await fetch(`/api/invoices/${invoice.id}/pdf`)
-            if (!response.ok) incomplete = true
-            if (response.ok) {
-              const pdfBlob = await response.arrayBuffer()
-              const fileName = `Faktura_${invoice.invoice_number}_${invoice.invoice_date}.pdf`
-              folder.file(fileName, pdfBlob)
-            }
-          } catch {
-            incomplete = true
-            console.error(`Failed to fetch invoice PDF: ${invoice.invoice_number}`)
-          }
-          // Original uploaded PDF
-          if (invoice.original_pdf_url) {
-            try {
-              const pdfBlob = await fetchOriginalPdfBytes(invoice.id)
-              if (!pdfBlob) incomplete = true
-              if (pdfBlob) {
-                const fileName = `Faktura_${invoice.invoice_number}_${invoice.invoice_date}_original.pdf`
-                folder.file(fileName, pdfBlob)
-              }
-            } catch {
-              incomplete = true
-              console.error(`Failed to fetch original PDF: ${invoice.invoice_number}`)
-            }
-          }
-        }
-      }
-
-      // Add company documents
-      if (selectedTypes.has('documents') && documentsInRange.length > 0) {
-        const folder = zip.folder(td('documentsFolder'))!
-        for (const doc of documentsInRange) {
-          try {
-            const signedUrl = await getDocumentSignedUrl(doc.file_path)
-            if (!signedUrl) incomplete = true
-            if (signedUrl) {
-              const response = await fetch(signedUrl)
-              if (!response.ok) incomplete = true
-              if (response.ok) {
-                const fileBlob = await response.arrayBuffer()
-                folder.file(doc.file_name, fileBlob)
-              }
-            }
-          } catch {
-            incomplete = true
-            console.error(`Failed to fetch document: ${doc.file_name}`)
-          }
-        }
-      }
-
+      if (expenseZipBytes === null) missing.push(td('expensesFolder'))
+      files.forEach((f, i) => {
+        if (!fileBytes[i]) missing.push(f.label)
+      })
       requireComplete()
+
+      if (expenseZipBytes) {
+        const expenseZip = await JSZip.loadAsync(expenseZipBytes)
+        const folder = zip.folder(td('expensesFolder'))!
+        for (const [name, file] of Object.entries(expenseZip.files)) {
+          if (!file.dir) folder.file(name, await file.async('arraybuffer'))
+        }
+      }
+      files.forEach((f, i) => {
+        zip.folder(f.folder)!.file(f.zipName, fileBytes[i]!)
+      })
+
       const zipBuffer = await zip.generateAsync({ type: 'blob' })
       downloadBlob(zipBuffer, `Dokument_${fromDate}_${toDate}.zip`)
       toast.success(t('downloadedFile', { format: 'ZIP' }))
     } catch (err) {
       if (!mounted.current) return
-      toast.error(err instanceof Error ? err.message : t('exportFailed'))
+      toast.error(err instanceof Error ? err.message : t('exportFailed'), { duration: 15000 })
     } finally {
       setExporting(null)
     }

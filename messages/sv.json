@@ -2062,6 +2062,9 @@
     "exportLoadError": "Alla exportuppgifter kunde inte hämtas. Försök igen innan du exporterar.",
     "retryLoad": "Försök igen",
     "noAttachmentsForPeriod": "Inga bilagor i den valda perioden.",
-    "incompleteExport": "Exporten kunde inte inkludera alla valda filer. Ingenting laddades ner. Försök igen, eller välj ZIP för dokumentformat som inte stöds."
+    "incompleteExport": "Exporten kunde inte hämta alla valda filer: {files}. Ingenting laddades ner. Försök igen.",
+    "partiallyEmbedded": "PDF:en laddades ner, men {count, plural, one {# fil} other {# filer}} kunde inte bäddas in och har en hänvisningssida i stället: {files}. Välj ZIP för att få originalfilerna.",
+    "notEmbeddedTitle": "Bilagan kunde inte bäddas in i PDF:en",
+    "notEmbeddedBody": "Filen kan vara lösenordsskyddad eller i ett format som inte går att lägga i en PDF. Originalfilen finns med i ZIP-exporten."
   }
 }

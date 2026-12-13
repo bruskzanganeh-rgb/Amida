@@ -2062,6 +2062,9 @@
     "exportLoadError": "Could not load all export data. Try again before exporting.",
     "retryLoad": "Try again",
     "noAttachmentsForPeriod": "No attachments in the selected period.",
-    "incompleteExport": "The export could not include every selected file. Nothing was downloaded. Please try again, or use ZIP for unsupported document formats."
+    "incompleteExport": "The export could not download every selected file: {files}. Nothing was downloaded. Please try again.",
+    "partiallyEmbedded": "The PDF was downloaded, but {count, plural, one {# file} other {# files}} could not be embedded and got a reference page instead: {files}. Choose ZIP to get the original files.",
+    "notEmbeddedTitle": "This attachment could not be embedded in the PDF",
+    "notEmbeddedBody": "The file may be password-protected or in a format that cannot be placed in a PDF. The original file is included in the ZIP export."
   }
 }
