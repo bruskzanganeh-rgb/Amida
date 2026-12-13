@@ -6,10 +6,6 @@ import { logActivity } from '@/lib/activity'
 import { rateLimit, rateLimitResponse } from '@/lib/rate-limit'
 
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
-  const ip = request.headers.get('x-forwarded-for') || 'unknown'
-  const { success } = rateLimit(`pdf:${ip}`, 20, 60_000)
-  if (!success) return rateLimitResponse()
-
   try {
     const { id } = await params
     const supabase = await createClient()
@@ -21,6 +17,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
+
+    // Per signed-in user, not per IP: a document export fetches every invoice
+    // PDF in the chosen period, which is often far more than 20 in a minute.
+    const { success } = rateLimit(`pdf:${user.id}`, 300, 60_000)
+    if (!success) return rateLimitResponse()
 
     // Fetch invoice with client - verify ownership
     const { data: invoice, error: invoiceError } = await supabase

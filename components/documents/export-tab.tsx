@@ -36,16 +36,20 @@ const DOWNLOAD_CONCURRENCY = 4
 // Retries network errors, rate limits and server errors (a brief storage or
 // function hiccup should not cost a whole export). Client errors such as 403 or
 // 404 are final, so they are not retried.
-async function fetchBytes(url: string, attempts = 3): Promise<ArrayBuffer | null> {
+async function fetchBytes(url: string, attempts = 4): Promise<ArrayBuffer | null> {
   for (let attempt = 1; attempt <= attempts; attempt++) {
+    let lastStatus = 0
     try {
       const response = await fetch(url)
+      lastStatus = response.status
       if (response.ok) return await response.arrayBuffer()
       if (response.status !== 429 && response.status < 500) return null
     } catch {
       // network error: retry below
     }
-    if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (attempt - 1)))
+    // A rate limit needs a longer pause than a network hiccup.
+    const baseDelay = lastStatus === 429 ? 5000 : 500
+    if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, baseDelay * 2 ** (attempt - 1)))
   }
   return null
 }
