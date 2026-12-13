@@ -33,13 +33,21 @@ type ExportFile = {
 // overwhelm the browser or storage.
 const DOWNLOAD_CONCURRENCY = 4
 
-async function fetchBytes(url: string): Promise<ArrayBuffer | null> {
-  try {
-    const response = await fetch(url)
-    return response.ok ? await response.arrayBuffer() : null
-  } catch {
-    return null
+// Retries network errors, rate limits and server errors (a brief storage or
+// function hiccup should not cost a whole export). Client errors such as 403 or
+// 404 are final, so they are not retried.
+async function fetchBytes(url: string, attempts = 3): Promise<ArrayBuffer | null> {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const response = await fetch(url)
+      if (response.ok) return await response.arrayBuffer()
+      if (response.status !== 429 && response.status < 500) return null
+    } catch {
+      // network error: retry below
+    }
+    if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (attempt - 1)))
   }
+  return null
 }
 
 async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -374,9 +382,7 @@ function AccountExport() {
         const files = collectExportFiles()
         const expensePdfPromise =
           selectedTypes.has('expenses') && expensesInRange.length > 0
-            ? fetch(`/api/expenses/export?${expenseParams('pdf')}`)
-                .then(async (r) => (r.ok ? r.arrayBuffer() : null))
-                .catch(() => null)
+            ? fetchBytes(`/api/expenses/export?${expenseParams('pdf')}`)
             : Promise.resolve(undefined)
         const [expenseBytes, fileBytes] = await Promise.all([
           expensePdfPromise,
@@ -435,9 +441,7 @@ function AccountExport() {
       const files = collectExportFiles()
       const expenseZipPromise =
         selectedTypes.has('expenses') && expensesInRange.length > 0
-          ? fetch(`/api/expenses/export?${expenseParams('zip')}`)
-              .then(async (r) => (r.ok ? r.arrayBuffer() : null))
-              .catch(() => null)
+          ? fetchBytes(`/api/expenses/export?${expenseParams('zip')}`)
           : Promise.resolve(undefined)
       const [expenseZipBytes, fileBytes] = await Promise.all([
         expenseZipPromise,
