@@ -40,6 +40,8 @@ import { GigCombobox } from '@/components/expenses/gig-combobox'
 import { GigListBox } from '@/components/expenses/gig-listbox'
 import { isValidReceiptFile, ALLOWED_RECEIPT_EXTENSIONS } from '@/lib/upload/file-validation'
 import { EXPENSE_CATEGORIES, categoryLabel } from '@/lib/expenses/categories'
+import { AmountInput, ExpenseKindToggle } from '@/components/expenses/amount-fields'
+import { signedAmount } from '@/lib/expenses/signed-amount'
 import { useBaseCurrency } from '@/lib/hooks/use-base-currency'
 import { ReceiptLiveCamera } from '@/components/expenses/receipt-live-camera'
 import { ReceiptCropEditor } from '@/components/expenses/receipt-crop-editor'
@@ -67,7 +69,6 @@ type Gig = {
 type ParsedData = {
   date: string | null
   supplier: string
-  amount: number
   currency: string
   category: string
   notes?: string
@@ -99,7 +100,15 @@ export function UploadReceiptDialog({
   const tt = useTranslations('toast')
   const { code: baseCurrency, symbol: baseCurrencySymbol } = useBaseCurrency()
   const formatLocale = useFormatLocale()
-  const { canScanReceipt, limits, usage, hasHadSubscription, loading: planLoading, loadError, refresh } = useSubscription()
+  const {
+    canScanReceipt,
+    limits,
+    usage,
+    hasHadSubscription,
+    loading: planLoading,
+    loadError,
+    refresh,
+  } = useSubscription()
   const saveRequestId = useRef<string | null>(null)
   const openerRef = useRef<HTMLElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -173,7 +182,7 @@ export function UploadReceiptDialog({
     setAdjustCrop(false)
     setCropNeedsReview(false)
     setError(null)
-    if (['image/jpeg','image/png','image/webp'].includes(selectedFile.type)) {
+    if (['image/jpeg', 'image/png', 'image/webp'].includes(selectedFile.type)) {
       void cropPhoto(selectedFile)
     } else setFile(selectedFile)
   }
@@ -209,7 +218,6 @@ export function UploadReceiptDialog({
     setGigs((data || []) as unknown as Gig[])
   }
 
-
   useEffect(() => {
     if (!hasUnsavedReceipt) return
     const warn = (event: BeforeUnloadEvent) => {
@@ -227,12 +235,12 @@ export function UploadReceiptDialog({
   // Raw string the user is typing in the amount field, so it can be cleared
   // (empty) and accept in-progress decimals like "0." without snapping to 0.
   const [amountStr, setAmountStr] = useState('')
+  const [isRefund, setIsRefund] = useState(false)
   const supabase = createClient()
 
   const [formData, setFormData] = useState<ParsedData>({
     date: new Date().toISOString().split('T')[0],
     supplier: '',
-    amount: 0,
     currency: 'SEK',
     category: 'other',
     notes: '',
@@ -295,13 +303,13 @@ export function UploadReceiptDialog({
     setFormData({
       date: new Date().toISOString().split('T')[0],
       supplier: '',
-      amount: 0,
       currency: baseCurrency,
       category: 'travel',
       notes: '',
       confidence: 0,
     })
     setAmountStr('')
+    setIsRefund(false)
     setStep('review')
   }
 
@@ -343,13 +351,14 @@ export function UploadReceiptDialog({
       setFormData({
         date: result.data.date || new Date().toISOString().split('T')[0],
         supplier: result.data.supplier,
-        amount: result.data.amount,
         currency: result.data.currency || 'SEK',
         category: result.data.category || 'other',
         notes: result.data.notes || '',
         confidence: result.data.confidence,
       })
-      setAmountStr(result.data.amount ? String(result.data.amount) : '')
+      // The scan returns refunds as negative amounts.
+      setAmountStr(result.data.amount ? String(Math.abs(result.data.amount)) : '')
+      setIsRefund(result.data.amount < 0)
 
       // Track usage
       fetch('/api/usage/increment', {
@@ -380,13 +389,14 @@ export function UploadReceiptDialog({
     if (!forceSave) setDuplicateWarning(null)
 
     try {
-      if (!formData.date || !Number.isFinite(formData.amount)) throw new Error(t('receiptDateAmountRequired'))
+      const amount = signedAmount(amountStr, isRefund)
+      if (!formData.date || amount === null) throw new Error(t('receiptDateAmountRequired'))
       // A foreign amount must never be labelled as the company's currency after a failed conversion.
-      let amountBase = formData.amount
+      let amountBase = amount
       if (formData.currency !== baseCurrency) {
         try {
           const { converted, rate } = await convert(
-            formData.amount,
+            amount,
             formData.currency as SupportedCurrency,
             baseCurrency,
             formData.date,
@@ -404,7 +414,7 @@ export function UploadReceiptDialog({
       formDataToSend.append('file', file)
       formDataToSend.append('date', formData.date || '')
       formDataToSend.append('supplier', formData.supplier)
-      formDataToSend.append('amount', formData.amount.toString())
+      formDataToSend.append('amount', amount.toString())
       formDataToSend.append('currency', formData.currency)
       formDataToSend.append('amount_base', amountBase.toString())
       formDataToSend.append('category', formData.category)
@@ -471,11 +481,11 @@ export function UploadReceiptDialog({
     setDuplicateWarning(null)
     setIsPrivate(false)
     setAmountStr('')
+    setIsRefund(false)
     setSelectedGigId(gigId || 'none')
     setFormData({
       date: new Date().toISOString().split('T')[0],
       supplier: '',
-      amount: 0,
       currency: 'SEK',
       category: 'other',
       notes: '',
@@ -494,417 +504,469 @@ export function UploadReceiptDialog({
 
   return (
     <>
-    <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent
-        onOpenAutoFocus={() => {
-          openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
-        }}
-        onCloseAutoFocus={(event) => {
-          const opener = openerRef.current
-          if (!opener?.isConnected) return
-          event.preventDefault()
-          // The discard confirmation also restores focus as it unmounts.
-          requestAnimationFrame(() => { if (opener.isConnected) opener.focus() })
-        }}
-        className={`amida-receipt-dialog max-h-[90vh] ${step === 'review' ? 'flex flex-col w-[95vw] md:max-w-5xl' : 'sm:max-w-[600px] overflow-y-auto'}`}
-      >
-        <DialogHeader>
-          <DialogTitle>
-            {step === 'upload' ? t('uploadReceipt') : t('reviewAndSave')}
-            {gigTitle && <span className="text-muted-foreground font-normal text-base ml-2">– {gigTitle}</span>}
-          </DialogTitle>
-          <DialogDescription>
-            {step === 'upload' ? t('uploadReceiptDescription') : t('reviewDescription')}
-          </DialogDescription>
-        </DialogHeader>
+      <Dialog open={open} onOpenChange={handleClose}>
+        <DialogContent
+          onOpenAutoFocus={() => {
+            openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+          }}
+          onCloseAutoFocus={(event) => {
+            const opener = openerRef.current
+            if (!opener?.isConnected) return
+            event.preventDefault()
+            // The discard confirmation also restores focus as it unmounts.
+            requestAnimationFrame(() => {
+              if (opener.isConnected) opener.focus()
+            })
+          }}
+          className={`amida-receipt-dialog max-h-[90vh] ${step === 'review' ? 'flex flex-col w-[95vw] md:max-w-5xl' : 'sm:max-w-[600px] overflow-y-auto'}`}
+        >
+          <DialogHeader>
+            <DialogTitle>
+              {step === 'upload' ? t('uploadReceipt') : t('reviewAndSave')}
+              {gigTitle && <span className="text-muted-foreground font-normal text-base ml-2">– {gigTitle}</span>}
+            </DialogTitle>
+            <DialogDescription>
+              {step === 'upload' ? t('uploadReceiptDescription') : t('reviewDescription')}
+            </DialogDescription>
+          </DialogHeader>
 
-        {error && (
-          <div className="flex items-center gap-2 p-3 rounded-lg bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-sm">
-            <AlertCircle className="h-4 w-4 shrink-0" />
-            {error}
-          </div>
-        )}
+          {error && (
+            <div className="flex items-center gap-2 p-3 rounded-lg bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-sm">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              {error}
+            </div>
+          )}
 
-        {duplicateWarning && (
-          <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/40">
-            <div className="flex items-start gap-2">
-              <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-              <div className="flex-1">
-                <p className="text-sm font-medium text-amber-800 dark:text-amber-300">
-                  {duplicateWarning.matchType === 'exact' ? t('duplicateFound') : t('possibleDuplicateFound')}
-                </p>
-                <p className="text-sm text-amber-700 dark:text-amber-400 mt-1">
-                  {t('similarExpenseExists')}: <strong>{duplicateWarning.supplier}</strong> -{' '}
-                  {duplicateWarning.amount.toLocaleString(formatLocale)} {baseCurrencySymbol} ({duplicateWarning.date})
-                  {duplicateWarning.category && ` [${duplicateWarning.category}]`}
-                </p>
-                {duplicateWarning.matchType &&
-                  duplicateWarning.matchType !== 'exact' &&
-                  duplicateWarning.inputSupplier &&
-                  duplicateWarning.inputSupplier.toLowerCase() !== duplicateWarning.supplier.toLowerCase() && (
-                    <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">
-                      {t('youEntered')}: &quot;{duplicateWarning.inputSupplier}&quot; → {t('matchedWith')}: &quot;
-                      {duplicateWarning.supplier}&quot;
-                    </p>
-                  )}
-                <div className="flex gap-2 mt-3">
-                  <Button size="sm" variant="outline" onClick={() => setDuplicateWarning(null)}>
-                    {tc('cancel')}
-                  </Button>
-                  <Button size="sm" variant="default" onClick={() => handleSave(true)} disabled={saving}>
-                    {saving ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : null}
-                    {t('saveAnyway')}
-                  </Button>
+          {duplicateWarning && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/40">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+                <div className="flex-1">
+                  <p className="text-sm font-medium text-amber-800 dark:text-amber-300">
+                    {duplicateWarning.matchType === 'exact' ? t('duplicateFound') : t('possibleDuplicateFound')}
+                  </p>
+                  <p className="text-sm text-amber-700 dark:text-amber-400 mt-1">
+                    {t('similarExpenseExists')}: <strong>{duplicateWarning.supplier}</strong> -{' '}
+                    {duplicateWarning.amount.toLocaleString(formatLocale)} {baseCurrencySymbol} ({duplicateWarning.date}
+                    ){duplicateWarning.category && ` [${duplicateWarning.category}]`}
+                  </p>
+                  {duplicateWarning.matchType &&
+                    duplicateWarning.matchType !== 'exact' &&
+                    duplicateWarning.inputSupplier &&
+                    duplicateWarning.inputSupplier.toLowerCase() !== duplicateWarning.supplier.toLowerCase() && (
+                      <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">
+                        {t('youEntered')}: &quot;{duplicateWarning.inputSupplier}&quot; → {t('matchedWith')}: &quot;
+                        {duplicateWarning.supplier}&quot;
+                      </p>
+                    )}
+                  <div className="flex gap-2 mt-3">
+                    <Button size="sm" variant="outline" onClick={() => setDuplicateWarning(null)}>
+                      {tc('cancel')}
+                    </Button>
+                    <Button size="sm" variant="default" onClick={() => handleSave(true)} disabled={saving}>
+                      {saving ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : null}
+                      {t('saveAnyway')}
+                    </Button>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {step === 'upload' && (
-          <div className="space-y-4">
-            {!file && !liveCamera && (
-              <Button type="button" className="w-full" onClick={captureReceipt} disabled={capturing || cropBusy}>
-                {t('scanPaperReceipt')}
-              </Button>
-            )}
-            {liveCamera && open ? <ReceiptLiveCamera onCancel={() => setLiveCamera(false)} onSystemCamera={() => {setLiveCamera(false); cameraInputRef.current?.click()}} onCapture={photo => {setLiveCamera(false); setError(null); void cropPhoto(photo)}} /> : adjustCrop && file ? <ReceiptCropEditor file={cropOriginal ?? file} busy={cropBusy} onApply={applyManualCrop} onCancel={() => {setAdjustCrop(false); setCropNeedsReview(false)}} /> : (
-            <div
-              className={`
+          {step === 'upload' && (
+            <div className="space-y-4">
+              {!file && !liveCamera && (
+                <Button type="button" className="w-full" onClick={captureReceipt} disabled={capturing || cropBusy}>
+                  {t('scanPaperReceipt')}
+                </Button>
+              )}
+              {liveCamera && open ? (
+                <ReceiptLiveCamera
+                  onCancel={() => setLiveCamera(false)}
+                  onSystemCamera={() => {
+                    setLiveCamera(false)
+                    cameraInputRef.current?.click()
+                  }}
+                  onCapture={(photo) => {
+                    setLiveCamera(false)
+                    setError(null)
+                    void cropPhoto(photo)
+                  }}
+                />
+              ) : adjustCrop && file ? (
+                <ReceiptCropEditor
+                  file={cropOriginal ?? file}
+                  busy={cropBusy}
+                  onApply={applyManualCrop}
+                  onCancel={() => {
+                    setAdjustCrop(false)
+                    setCropNeedsReview(false)
+                  }}
+                />
+              ) : (
+                <div
+                  className={`
                 border-2 border-dashed rounded-lg p-8 text-center cursor-pointer
                 transition-colors
                 ${preview ? 'border-green-300 dark:border-green-900/40 bg-green-50 dark:bg-green-950/30' : 'border-gray-300 dark:border-border hover:border-gray-400 dark:hover:border-gray-600'}
               `}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={cropBusy ? (e) => e.preventDefault() : handleDrop}
-              onClick={() => !cropBusy && !file && fileInputRef.current?.click()}
-            >
-              {file ? (
-                <div className="space-y-4">
-                  {preview ? (
-                    <div className="relative max-h-48 h-48 w-full mx-auto">
-                      <NextImage
-                        src={preview}
-                        alt=""
-                        fill
-                        className="object-contain rounded-lg shadow-sm"
-                        unoptimized
-                      />
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={cropBusy ? (e) => e.preventDefault() : handleDrop}
+                  onClick={() => !cropBusy && !file && fileInputRef.current?.click()}
+                >
+                  {file ? (
+                    <div className="space-y-4">
+                      {preview ? (
+                        <div className="relative max-h-48 h-48 w-full mx-auto">
+                          <NextImage
+                            src={preview}
+                            alt=""
+                            fill
+                            className="object-contain rounded-lg shadow-sm"
+                            unoptimized
+                          />
+                        </div>
+                      ) : (
+                        <div className="flex flex-col items-center">
+                          <FileText className="h-16 w-16 text-red-500" />
+                          <p className="text-sm text-gray-500 dark:text-muted-foreground mt-2">{t('pdfFile')}</p>
+                        </div>
+                      )}
+                      <p className="text-sm text-green-600 font-medium break-all">{file?.name}</p>
+                      {preview && file.type !== 'image/gif' && (
+                        <div className="flex flex-wrap justify-center gap-2">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={cropBusy}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setAdjustCrop(true)
+                            }}
+                          >
+                            {cropBusy ? t('receiptCropping') : t('receiptAdjustCrop')}
+                          </Button>
+                          {cropOriginal && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setFile(cropOriginal)
+                                setCropOriginal(null)
+                                setCropNeedsReview(false)
+                              }}
+                            >
+                              {t('receiptUseOriginal')}
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                      {cropOriginal && <p className="text-xs text-muted-foreground">{t('receiptCroppedPreview')}</p>}
+                      {cropNeedsReview && (
+                        <p className="text-sm text-muted-foreground">{t('receiptCropNotDetected')}</p>
+                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={cropBusy}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (fileInputRef.current) fileInputRef.current.value = ''
+                          setCropOriginal(null)
+                          setCropNeedsReview(false)
+                          setFile(null)
+                        }}
+                      >
+                        <X className="h-4 w-4 mr-1" />
+                        {tc('remove')}
+                      </Button>
                     </div>
                   ) : (
-                    <div className="flex flex-col items-center">
-                      <FileText className="h-16 w-16 text-red-500" />
-                      <p className="text-sm text-gray-500 dark:text-muted-foreground mt-2">{t('pdfFile')}</p>
+                    <div className="space-y-2">
+                      <div className="mx-auto w-12 h-12 rounded-full bg-gray-100 dark:bg-muted flex items-center justify-center">
+                        <ImageIcon className="h-6 w-6 text-gray-400 dark:text-muted-foreground" />
+                      </div>
+                      <button
+                        type="button"
+                        className="min-h-11 rounded-md px-2 text-sm text-gray-600 dark:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          fileInputRef.current?.click()
+                        }}
+                      >
+                        {t('selectReceiptFile')}
+                      </button>
+                      <p className="text-xs text-gray-400 dark:text-muted-foreground">{t('fileFormats')}</p>
                     </div>
                   )}
-                  <p className="text-sm text-green-600 font-medium break-all">{file?.name}</p>
-                  {preview && file.type !== 'image/gif' && (
-                    <div className="flex flex-wrap justify-center gap-2">
-                      <Button type="button" variant="outline" size="sm" disabled={cropBusy} onClick={(e) => {
-                        e.stopPropagation()
-                        setAdjustCrop(true)
-                      }}>
-                        {cropBusy ? t('receiptCropping') : t('receiptAdjustCrop')}
-                      </Button>
-                      {cropOriginal && <Button type="button" variant="ghost" size="sm" onClick={(e) => {
-                        e.stopPropagation()
-                        setFile(cropOriginal)
-                        setCropOriginal(null)
-                        setCropNeedsReview(false)
-                      }}>{t('receiptUseOriginal')}</Button>}
-                    </div>
-                  )}
-                  {cropOriginal && <p className="text-xs text-muted-foreground">{t('receiptCroppedPreview')}</p>}
-                  {cropNeedsReview && <p className="text-sm text-muted-foreground">{t('receiptCropNotDetected')}</p>}
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={cropBusy}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      if (fileInputRef.current) fileInputRef.current.value = ''
-                      setCropOriginal(null)
-                      setCropNeedsReview(false)
-                      setFile(null)
-                    }}
-                  >
-                    <X className="h-4 w-4 mr-1" />
-                    {tc('remove')}
-                  </Button>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  <div className="mx-auto w-12 h-12 rounded-full bg-gray-100 dark:bg-muted flex items-center justify-center">
-                    <ImageIcon className="h-6 w-6 text-gray-400 dark:text-muted-foreground" />
-                  </div>
-                  <button
-                    type="button"
-                    className="min-h-11 rounded-md px-2 text-sm text-gray-600 dark:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      fileInputRef.current?.click()
-                    }}
-                  >
-                    {t('selectReceiptFile')}
-                  </button>
-                  <p className="text-xs text-gray-400 dark:text-muted-foreground">{t('fileFormats')}</p>
                 </div>
               )}
-            </div>)}
 
-            <input
-              ref={cameraInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp"
-              capture="environment"
-              className="hidden"
-              onChange={(e) => {
-                const photo = e.target.files?.[0]
-                e.target.value = ''
-                if (!photo) return
-                const validation = isValidReceiptFile(photo)
-                if (!validation.valid) { toast.error(validation.error); return }
-                setError(null)
-                void cropPhoto(photo)
-              }}
-            />
-            <input
-              id="receipt-file"
-              ref={fileInputRef}
-              type="file"
-              accept={ALLOWED_RECEIPT_EXTENSIONS}
-              onChange={handleFileChange}
-              className="hidden"
-            />
-          </div>
-        )}
-
-        {step === 'review' && (
-          <div className="flex flex-col md:flex-row gap-6 min-w-0 flex-1 overflow-y-auto">
-            {/* Vänster kolumn: Kvittobild */}
-            <div className="w-full md:w-44 md:shrink-0 space-y-3">
-              <Label className="text-sm font-medium">{t('receipt')}</Label>
-              {file &&
-                (preview ? (
-                  <div className="relative w-full h-40 md:h-56 rounded-lg border shadow-sm overflow-hidden">
-                    <NextImage src={preview} alt="" fill className="object-contain" unoptimized />
-                  </div>
-                ) : pdfUrl ? (
-                  <iframe
-                    src={pdfUrl}
-                    className="w-full h-40 md:h-56 rounded-lg border shadow-sm"
-                    title="PDF preview"
-                  />
-                ) : (
-                  <div className="w-full h-40 md:h-56 rounded-lg border flex flex-col items-center justify-center bg-gray-50 dark:bg-muted">
-                    <FileText className="h-12 w-12 text-red-500" />
-                    <p className="text-xs text-gray-500 dark:text-muted-foreground mt-2">{t('pdfFile')}</p>
-                  </div>
-                ))}
-              {file && <p className="text-xs text-gray-500 dark:text-muted-foreground truncate">{file.name}</p>}
-              {formData.confidence > 0 && (
-                <p className="text-xs text-gray-400 dark:text-muted-foreground">
-                  {t('aiConfidence')}: {Math.round(formData.confidence * 100)}%
-                </p>
-              )}
+              <input
+                ref={cameraInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                capture="environment"
+                className="hidden"
+                onChange={(e) => {
+                  const photo = e.target.files?.[0]
+                  e.target.value = ''
+                  if (!photo) return
+                  const validation = isValidReceiptFile(photo)
+                  if (!validation.valid) {
+                    toast.error(validation.error)
+                    return
+                  }
+                  setError(null)
+                  void cropPhoto(photo)
+                }}
+              />
+              <input
+                id="receipt-file"
+                ref={fileInputRef}
+                type="file"
+                accept={ALLOWED_RECEIPT_EXTENSIONS}
+                onChange={handleFileChange}
+                className="hidden"
+              />
             </div>
+          )}
 
-            {/* Mitten kolumn: Formulärfält */}
-            <div className="w-full md:w-72 md:shrink-0 space-y-3">
-              <div className="space-y-1">
-                <Label htmlFor="date">{t('date')}</Label>
-                <Input
-                  id="date"
-                  type="date"
-                  value={formData.date || ''}
-                  onChange={(e) => setFormData({ ...formData, date: e.target.value })}
-                />
-              </div>
-
-              <div className="space-y-1">
-                <Label htmlFor="supplier">{t('supplier')}</Label>
-                <Input
-                  id="supplier"
-                  list="supplier-suggestions"
-                  value={formData.supplier}
-                  onChange={(e) => setFormData({ ...formData, supplier: e.target.value })}
-                  placeholder={t('supplierPlaceholder')}
-                />
-                {existingSuppliers.length > 0 && (
-                  <datalist id="supplier-suggestions">
-                    {existingSuppliers.map((s) => (
-                      <option key={s} value={s} />
-                    ))}
-                  </datalist>
+          {step === 'review' && (
+            <div className="flex flex-col md:flex-row gap-6 min-w-0 flex-1 overflow-y-auto">
+              {/* Vänster kolumn: Kvittobild */}
+              <div className="w-full md:w-44 md:shrink-0 space-y-3">
+                <Label className="text-sm font-medium">{t('receipt')}</Label>
+                {file &&
+                  (preview ? (
+                    <div className="relative w-full h-40 md:h-56 rounded-lg border shadow-sm overflow-hidden">
+                      <NextImage src={preview} alt="" fill className="object-contain" unoptimized />
+                    </div>
+                  ) : pdfUrl ? (
+                    <iframe
+                      src={pdfUrl}
+                      className="w-full h-40 md:h-56 rounded-lg border shadow-sm"
+                      title="PDF preview"
+                    />
+                  ) : (
+                    <div className="w-full h-40 md:h-56 rounded-lg border flex flex-col items-center justify-center bg-gray-50 dark:bg-muted">
+                      <FileText className="h-12 w-12 text-red-500" />
+                      <p className="text-xs text-gray-500 dark:text-muted-foreground mt-2">{t('pdfFile')}</p>
+                    </div>
+                  ))}
+                {file && <p className="text-xs text-gray-500 dark:text-muted-foreground truncate">{file.name}</p>}
+                {formData.confidence > 0 && (
+                  <p className="text-xs text-gray-400 dark:text-muted-foreground">
+                    {t('aiConfidence')}: {Math.round(formData.confidence * 100)}%
+                  </p>
                 )}
               </div>
 
-              <div className="flex gap-3">
-                <div className="flex-1 space-y-1">
-                  <Label htmlFor="amount">{t('amount')}</Label>
+              {/* Mitten kolumn: Formulärfält */}
+              <div className="w-full md:w-72 md:shrink-0 space-y-3">
+                <div className="space-y-1">
+                  <Label htmlFor="date">{t('date')}</Label>
                   <Input
-                    id="amount"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    placeholder="0"
-                    value={amountStr}
-                    onChange={(e) => {
-                      setAmountStr(e.target.value)
-                      setFormData({ ...formData, amount: parseFloat(e.target.value) || 0 })
-                    }}
+                    id="date"
+                    type="date"
+                    value={formData.date || ''}
+                    onChange={(e) => setFormData({ ...formData, date: e.target.value })}
                   />
                 </div>
-                <div className="w-24 space-y-1">
-                  <Label htmlFor="currency">{t('currency')}</Label>
+
+                <div className="space-y-1">
+                  <Label htmlFor="supplier">{t('supplier')}</Label>
+                  <Input
+                    id="supplier"
+                    list="supplier-suggestions"
+                    value={formData.supplier}
+                    onChange={(e) => setFormData({ ...formData, supplier: e.target.value })}
+                    placeholder={t('supplierPlaceholder')}
+                  />
+                  {existingSuppliers.length > 0 && (
+                    <datalist id="supplier-suggestions">
+                      {existingSuppliers.map((s) => (
+                        <option key={s} value={s} />
+                      ))}
+                    </datalist>
+                  )}
+                </div>
+
+                <ExpenseKindToggle isRefund={isRefund} onChange={setIsRefund} />
+
+                <div className="flex gap-3">
+                  <div className="flex-1 space-y-1">
+                    <Label htmlFor="amount">{t('amount')}</Label>
+                    <AmountInput
+                      id="amount"
+                      value={amountStr}
+                      onValueChange={setAmountStr}
+                      onRefund={() => setIsRefund(true)}
+                    />
+                  </div>
+                  <div className="w-24 space-y-1">
+                    <Label htmlFor="currency">{t('currency')}</Label>
+                    <Select
+                      value={formData.currency}
+                      onValueChange={(value) => setFormData({ ...formData, currency: value })}
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {currencies.map((c) => (
+                          <SelectItem key={c} value={c}>
+                            {c}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <Label htmlFor="category">{t('category')}</Label>
                   <Select
-                    value={formData.currency}
-                    onValueChange={(value) => setFormData({ ...formData, currency: value })}
+                    value={formData.category}
+                    onValueChange={(value) => setFormData({ ...formData, category: value })}
                   >
                     <SelectTrigger className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {currencies.map((c) => (
+                      {EXPENSE_CATEGORIES.map((c) => (
                         <SelectItem key={c} value={c}>
-                          {c}
+                          {categoryLabel(c, t)}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </div>
-              </div>
 
-              <div className="space-y-1">
-                <Label htmlFor="category">{t('category')}</Label>
-                <Select
-                  value={formData.category}
-                  onValueChange={(value) => setFormData({ ...formData, category: value })}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {EXPENSE_CATEGORIES.map((c) => (
-                      <SelectItem key={c} value={c}>
-                        {categoryLabel(c, t)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="space-y-1">
-                <Label htmlFor="notes">{t('notes')}</Label>
-                <Textarea
-                  id="notes"
-                  rows={2}
-                  value={formData.notes || ''}
-                  onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
-                  placeholder={t('optionalDescription')}
-                />
-              </div>
-
-              <label className="flex items-center gap-2 cursor-pointer pt-1">
-                <Checkbox checked={isPrivate} onCheckedChange={(checked) => setIsPrivate(checked === true)} />
-                <span className="text-sm">{t('privateHint')}</span>
-              </label>
-            </div>
-
-            {/* Höger kolumn: Uppdragsväljare */}
-            {!gigId && (
-              <div className="flex-1 min-w-0 space-y-2">
-                <Label>
-                  {t('linkToGig')} <span className="text-muted-foreground font-normal">({tc('optional')})</span>
-                </Label>
-                <div className="md:hidden">
-                  <GigCombobox gigs={gigs} value={selectedGigId} onValueChange={setSelectedGigId} />
+                <div className="space-y-1">
+                  <Label htmlFor="notes">{t('notes')}</Label>
+                  <Textarea
+                    id="notes"
+                    rows={2}
+                    value={formData.notes || ''}
+                    onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
+                    placeholder={t('optionalDescription')}
+                  />
                 </div>
-                <div className="hidden md:block">
-                  <GigListBox gigs={gigs} value={selectedGigId} onValueChange={setSelectedGigId} />
+
+                <label className="flex items-center gap-2 cursor-pointer pt-1">
+                  <Checkbox checked={isPrivate} onCheckedChange={(checked) => setIsPrivate(checked === true)} />
+                  <span className="text-sm">{t('privateHint')}</span>
+                </label>
+              </div>
+
+              {/* Höger kolumn: Uppdragsväljare */}
+              {!gigId && (
+                <div className="flex-1 min-w-0 space-y-2">
+                  <Label>
+                    {t('linkToGig')} <span className="text-muted-foreground font-normal">({tc('optional')})</span>
+                  </Label>
+                  <div className="md:hidden">
+                    <GigCombobox gigs={gigs} value={selectedGigId} onValueChange={setSelectedGigId} />
+                  </div>
+                  <div className="hidden md:block">
+                    <GigListBox gigs={gigs} value={selectedGigId} onValueChange={setSelectedGigId} />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {step === 'upload' && !liveCamera && !adjustCrop && !cropBusy && !canScanReceipt && file && (
+            <div className="px-6 pb-2">
+              <UpgradePrompt
+                loading={planLoading}
+                loadError={loadError}
+                onRetry={refresh}
+                type="scan"
+                current={usage?.receipt_scan_count || 0}
+                limit={limits.receiptScans === Infinity ? 0 : limits.receiptScans}
+                showTrial={!hasHadSubscription}
+                onManualFallback={handleSkipAI}
+              />
+            </div>
+          )}
+
+          <DialogFooter>
+            {step === 'upload' && !liveCamera && !adjustCrop && (
+              <div className="flex gap-2 w-full justify-between">
+                <Button variant="outline" onClick={() => handleClose(false)}>
+                  {tc('cancel')}
+                </Button>
+                <div className="flex gap-2">
+                  <Button
+                    variant="outline"
+                    onClick={handleSkipAI}
+                    disabled={!file || scanning || cropBusy || adjustCrop}
+                  >
+                    <PenLine className="mr-2 h-4 w-4" />
+                    {t('manualEntry')}
+                  </Button>
+                  <Button
+                    onClick={handleScan}
+                    disabled={!file || scanning || cropBusy || adjustCrop || !canScanReceipt}
+                  >
+                    {scanning ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        {t('scanningReceipt')}
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="mr-2 h-4 w-4" />
+                        {t('scanWithAI')}
+                      </>
+                    )}
+                  </Button>
                 </div>
               </div>
             )}
-          </div>
-        )}
 
-        {step === 'upload' && !liveCamera && !adjustCrop && !cropBusy && !canScanReceipt && file && (
-          <div className="px-6 pb-2">
-            <UpgradePrompt
-              loading={planLoading}
-              loadError={loadError}
-              onRetry={refresh}
-              type="scan"
-              current={usage?.receipt_scan_count || 0}
-              limit={limits.receiptScans === Infinity ? 0 : limits.receiptScans}
-              showTrial={!hasHadSubscription}
-              onManualFallback={handleSkipAI}
-            />
-          </div>
-        )}
-
-        <DialogFooter>
-          {step === 'upload' && !liveCamera && !adjustCrop && (
-            <div className="flex gap-2 w-full justify-between">
-              <Button variant="outline" onClick={() => handleClose(false)}>
-                {tc('cancel')}
-              </Button>
-              <div className="flex gap-2">
-                <Button variant="outline" onClick={handleSkipAI} disabled={!file || scanning || cropBusy || adjustCrop}>
-                  <PenLine className="mr-2 h-4 w-4" />
-                  {t('manualEntry')}
+            {step === 'review' && (
+              <>
+                <Button variant="outline" disabled={saving} onClick={() => setStep('upload')}>
+                  {tc('back')}
                 </Button>
-                <Button onClick={handleScan} disabled={!file || scanning || cropBusy || adjustCrop || !canScanReceipt}>
-                  {scanning ? (
+                <Button onClick={() => handleSave()} disabled={saving}>
+                  {saving ? (
                     <>
                       <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      {t('scanningReceipt')}
+                      {t('saving')}
                     </>
                   ) : (
                     <>
-                      <Sparkles className="mr-2 h-4 w-4" />
-                      {t('scanWithAI')}
+                      <Upload className="mr-2 h-4 w-4" />
+                      {t('saveExpense')}
                     </>
                   )}
                 </Button>
-              </div>
-            </div>
-          )}
-
-          {step === 'review' && (
-            <>
-              <Button variant="outline" disabled={saving} onClick={() => setStep('upload')}>
-                {tc('back')}
-              </Button>
-              <Button onClick={() => handleSave()} disabled={saving}>
-                {saving ? (
-                  <>
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                    {t('saving')}
-                  </>
-                ) : (
-                  <>
-                    <Upload className="mr-2 h-4 w-4" />
-                    {t('saveExpense')}
-                  </>
-                )}
-              </Button>
-            </>
-          )}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-    <ConfirmDialog
-      open={confirmClose}
-      onOpenChange={setConfirmClose}
-      title={t('discardTitle')}
-      description={scanning || saving ? t('waitBeforeClosing') : t('discardDescription')}
-      confirmDisabled={scanning || saving}
-      confirmLabel={t('discardChanges')}
-      cancelLabel={t('keepEditing')}
-      onConfirm={() => { resetDialog(); onOpenChange(false) }}
-    />
+              </>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <ConfirmDialog
+        open={confirmClose}
+        onOpenChange={setConfirmClose}
+        title={t('discardTitle')}
+        description={scanning || saving ? t('waitBeforeClosing') : t('discardDescription')}
+        confirmDisabled={scanning || saving}
+        confirmLabel={t('discardChanges')}
+        cancelLabel={t('keepEditing')}
+        onConfirm={() => {
+          resetDialog()
+          onOpenChange(false)
+        }}
+      />
     </>
   )
 }

@@ -25,6 +25,8 @@ import { GigCombobox } from '@/components/expenses/gig-combobox'
 import { GigListBox } from '@/components/expenses/gig-listbox'
 import { isValidReceiptFile, ALLOWED_RECEIPT_EXTENSIONS } from '@/lib/upload/file-validation'
 import { EXPENSE_CATEGORIES, categoryLabel } from '@/lib/expenses/categories'
+import { AmountInput, ExpenseKindToggle } from '@/components/expenses/amount-fields'
+import { signedAmount } from '@/lib/expenses/signed-amount'
 
 type Expense = {
   id: string
@@ -93,7 +95,6 @@ export function EditExpenseDialog({
   const [formData, setFormData] = useState({
     date: '',
     supplier: '',
-    amount: 0,
     currency: 'SEK',
     category: 'other',
     notes: '',
@@ -104,6 +105,7 @@ export function EditExpenseDialog({
   // Raw string for the amount field so it can be cleared (empty) and accept
   // in-progress decimals like "0." without snapping back to 0.
   const [amountStr, setAmountStr] = useState('')
+  const [isRefund, setIsRefund] = useState(false)
 
   async function loadAttachment(expenseId: string) {
     setAttachmentLoading(true)
@@ -124,14 +126,12 @@ export function EditExpenseDialog({
     }
   }
 
-
   // Uppdatera form och ladda attachment när expense ändras
   useEffect(() => {
     if (expense && open) {
       setFormData({
         date: expense.date,
         supplier: expense.supplier,
-        amount: expense.amount,
         currency: expense.currency || 'SEK',
         category: expense.category || 'other',
         notes: expense.notes || '',
@@ -139,7 +139,8 @@ export function EditExpenseDialog({
         is_private: expense.is_private ?? false,
         sent_to_accountant_at: expense.sent_to_accountant_at ?? null,
       })
-      setAmountStr(expense.amount != null ? String(expense.amount) : '')
+      setAmountStr(expense.amount != null ? String(Math.abs(expense.amount)) : '')
+      setIsRefund(expense.amount < 0)
       setHasAttachment(!!expense.attachment_url)
 
       // Ladda signerad URL om det finns attachment
@@ -235,6 +236,11 @@ export function EditExpenseDialog({
       toast.error(t('supplierRequired'))
       return
     }
+    const amount = signedAmount(amountStr, isRefund)
+    if (!formData.date || amount === null) {
+      toast.error(t('receiptDateAmountRequired'))
+      return
+    }
 
     setSaving(true)
 
@@ -246,7 +252,7 @@ export function EditExpenseDialog({
         body: JSON.stringify({
           date: formData.date,
           supplier: formData.supplier,
-          amount: formData.amount,
+          amount,
           currency: formData.currency,
           category: formData.category,
           notes: formData.notes || null,
@@ -361,8 +367,16 @@ export function EditExpenseDialog({
                 </div>
               ) : hasAttachment && !attachmentUrl ? (
                 <div className="space-y-2">
-                  <p role="status" className="text-sm text-muted-foreground">{t('receiptUnavailable')}</p>
-                  <Button variant="outline" size="sm" className="w-full max-md:min-h-[44px]" disabled={uploadingAttachment} onClick={() => loadAttachment(expense.id)}>
+                  <p role="status" className="text-sm text-muted-foreground">
+                    {t('receiptUnavailable')}
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="w-full max-md:min-h-[44px]"
+                    disabled={uploadingAttachment}
+                    onClick={() => loadAttachment(expense.id)}
+                  >
                     {tc('retry')}
                   </Button>
                   <Button
@@ -448,20 +462,16 @@ export function EditExpenseDialog({
                 )}
               </div>
 
+              <ExpenseKindToggle isRefund={isRefund} onChange={setIsRefund} />
+
               <div className="flex gap-3">
                 <div className="flex-1 space-y-1">
                   <Label htmlFor="amount">{t('amount')}</Label>
-                  <Input
+                  <AmountInput
                     id="amount"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    placeholder="0"
                     value={amountStr}
-                    onChange={(e) => {
-                      setAmountStr(e.target.value)
-                      setFormData({ ...formData, amount: parseFloat(e.target.value) || 0 })
-                    }}
+                    onValueChange={setAmountStr}
+                    onRefund={() => setIsRefund(true)}
                   />
                 </div>
                 <div className="w-24 space-y-1">
@@ -518,7 +528,11 @@ export function EditExpenseDialog({
                   checked={formData.is_private}
                   onCheckedChange={(checked) => setFormData({ ...formData, is_private: checked === true })}
                 />
-                <span className="text-sm">{expense?.reimbursement_payer_name && formData.is_private ? t('paidByName', { name: expense.reimbursement_payer_name }) : t('privateHint')}</span>
+                <span className="text-sm">
+                  {expense?.reimbursement_payer_name && formData.is_private
+                    ? t('paidByName', { name: expense.reimbursement_payer_name })
+                    : t('privateHint')}
+                </span>
               </label>
 
               <label className="flex items-center gap-2 cursor-pointer max-md:min-h-[44px]">

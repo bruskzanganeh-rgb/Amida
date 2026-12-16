@@ -507,20 +507,60 @@ describe('parseAIResponse — expense preprocessing', () => {
     expect(data.total).toBe(89.6)
   })
 
-  it('does not silently replace a refund total with zero when tax details are absent', async () => {
-    mockCreate.mockResolvedValueOnce(makeMockMessage(makeExpenseResponse({data: {
-      ...makeExpenseResponse().data, subtotal: null, vatAmount: null, total: -125,
-    }})))
-    await expect(classifyImageDocument('base64data', 'image/jpeg', 'refund.jpg'))
-      .rejects.toThrow('credit or refund')
+  it('imports a refund without tax details as a negative expense', async () => {
+    mockCreate.mockResolvedValueOnce(
+      makeMockMessage(
+        makeExpenseResponse({
+          data: {
+            ...makeExpenseResponse().data,
+            subtotal: null,
+            vatAmount: null,
+            vatRate: 25,
+            total: -125,
+          },
+        }),
+      ),
+    )
+    const { data } = await classifyImageDocument('base64data', 'image/jpeg', 'refund.jpg')
+    expect(data).toMatchObject({ subtotal: -100, vatAmount: -25, total: -125 })
+  })
+
+  it('makes flagged refunds negative whichever sign the model used', async () => {
+    for (const sign of [1, -1]) {
+      mockCreate.mockResolvedValueOnce(
+        makeMockMessage(
+          makeExpenseResponse({
+            data: {
+              ...makeExpenseResponse().data,
+              isRefund: true,
+              subtotal: 27.1 * sign,
+              vatAmount: 6.78 * sign,
+              total: 33.88 * sign,
+            },
+          }),
+        ),
+      )
+      const { data } = await classifyImageDocument('base64data', 'image/jpeg', 'refund.jpg')
+      expect(data).toMatchObject({ subtotal: -27.1, vatAmount: -6.78, total: -33.88 })
+    }
   })
 
   it('preserves explicit zero tax instead of recalculating it from the nominal rate', async () => {
-    mockCreate.mockResolvedValueOnce(makeMockMessage(makeExpenseResponse({data: {
-      ...makeExpenseResponse().data, subtotal: 100, vatAmount: 0, vatRate: 25, total: 100,
-    }})))
+    mockCreate.mockResolvedValueOnce(
+      makeMockMessage(
+        makeExpenseResponse({
+          data: {
+            ...makeExpenseResponse().data,
+            subtotal: 100,
+            vatAmount: 0,
+            vatRate: 25,
+            total: 100,
+          },
+        }),
+      ),
+    )
     const result = await classifyImageDocument('base64data', 'image/jpeg', 'receipt.jpg')
-    expect(result.data).toMatchObject({subtotal:100,vatAmount:0,total:100})
+    expect(result.data).toMatchObject({ subtotal: 100, vatAmount: 0, total: 100 })
   })
 
   it('sets zeros when total is 0 and subtotal/vatAmount are missing', async () => {
@@ -756,9 +796,15 @@ describe('parseAIResponse — invoice preprocessing', () => {
   })
 
   it.each([0, '0'])('preserves explicit zero invoice VAT (%s)', async (vatRate) => {
-    const response = makeInvoiceResponse({ data: {
-      ...makeInvoiceResponse().data, subtotal: 100, vatAmount: 0, vatRate, total: 100,
-    } })
+    const response = makeInvoiceResponse({
+      data: {
+        ...makeInvoiceResponse().data,
+        subtotal: 100,
+        vatAmount: 0,
+        vatRate,
+        total: 100,
+      },
+    })
     mockCreate.mockResolvedValueOnce(makeMockMessage(response))
     const result = await classifyImageDocument('base64data', 'image/jpeg', 'faktura.jpg')
     expect(result.data).toMatchObject({ subtotal: 100, vatAmount: 0, vatRate: 0, total: 100 })
@@ -1043,13 +1089,14 @@ describe('Zod schema validation via classifyImageDocument', () => {
     expect(data.date).toBeNull()
   })
 
-  it('rejects negative total', async () => {
+  it('gives net and VAT the same sign as a negative total', async () => {
     const response = makeExpenseResponse({
       data: { ...makeExpenseResponse().data, subtotal: 100, vatAmount: 25, total: -125 },
     })
     mockCreate.mockResolvedValueOnce(makeMockMessage(response))
 
-    await expect(classifyImageDocument('base64data', 'image/jpeg', 'receipt.jpg')).rejects.toThrow()
+    const { data } = await classifyImageDocument('base64data', 'image/jpeg', 'receipt.jpg')
+    expect(data).toMatchObject({ subtotal: -100, vatAmount: -25, total: -125 })
   })
 
   it('accepts all valid currencies', async () => {

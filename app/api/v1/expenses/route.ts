@@ -8,12 +8,16 @@ import { EXPENSE_CATEGORIES } from '@/lib/expenses/categories'
 import { getRateServer, SUPPORTED_CURRENCIES, type SupportedCurrency } from '@/lib/currency/exchange'
 
 const createExpenseSchema = z.object({
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
-    const parsed = new Date(value + 'T12:00:00Z')
-    return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
-  }, 'Invalid date'),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .refine((value) => {
+      const parsed = new Date(value + 'T12:00:00Z')
+      return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
+    }, 'Invalid date'),
   supplier: z.string().min(1),
-  amount: z.number().finite().min(0),
+  // Negative amounts are refunds and credit notes.
+  amount: z.number().finite(),
   currency: z.enum(SUPPORTED_CURRENCIES).optional(),
   category: z.enum(EXPENSE_CATEGORIES).optional(),
   notes: z.string().nullable().optional(),
@@ -40,12 +44,19 @@ export async function GET(request: NextRequest) {
     const offset = parseInt(searchParams.get('offset') || '0')
 
     const supabase = createAdminClient()
-    const { data: membership, error: membershipError } = await supabase.from('company_members')
-      .select('company_id').eq('user_id', auth.userId).is('removed_at', null).maybeSingle()
+    const { data: membership, error: membershipError } = await supabase
+      .from('company_members')
+      .select('company_id')
+      .eq('user_id', auth.userId)
+      .is('removed_at', null)
+      .maybeSingle()
     if (membershipError) return apiError('Unable to verify company membership', 503)
     if (!membership?.company_id) return apiError('Active company membership required', 403)
-    const { data: company, error: companyError } = await supabase.from('companies')
-      .select('gig_visibility').eq('id', membership.company_id).single()
+    const { data: company, error: companyError } = await supabase
+      .from('companies')
+      .select('gig_visibility')
+      .eq('id', membership.company_id)
+      .single()
     if (companyError || !company) return apiError('Unable to verify company', 503)
     let query = supabase
       .from('expenses')
@@ -64,19 +75,25 @@ export async function GET(request: NextRequest) {
 
     // Resolve linked details with the same visibility rule as the app's RLS.
     // Legacy links must not expose another company's or a colleague's private gig.
-    const gigIds = [...new Set((data || []).flatMap(expense => expense.gig_id ? [expense.gig_id] : []))]
+    const gigIds = [...new Set((data || []).flatMap((expense) => (expense.gig_id ? [expense.gig_id] : [])))]
     let gigs: { id: string; project_name: string | null; date: string }[] = []
     if (gigIds.length) {
-      let linked = supabase.from('gigs').select('id, project_name, date')
-        .in('id', gigIds).eq('company_id', membership.company_id)
+      let linked = supabase
+        .from('gigs')
+        .select('id, project_name, date')
+        .in('id', gigIds)
+        .eq('company_id', membership.company_id)
       if (company.gig_visibility !== 'shared') linked = linked.eq('user_id', auth.userId)
       const result = await linked
       if (result.error) throw result.error
       gigs = result.data || []
     }
-    const visibleGigs = new Map(gigs.map(gig => [gig.id, gig]))
+    const visibleGigs = new Map(gigs.map((gig) => [gig.id, gig]))
     return apiSuccess({
-      expenses: (data || []).map(expense => ({ ...expense, gig: expense.gig_id ? visibleGigs.get(expense.gig_id) || null : null })),
+      expenses: (data || []).map((expense) => ({
+        ...expense,
+        gig: expense.gig_id ? visibleGigs.get(expense.gig_id) || null : null,
+      })),
       pagination: { total: count || 0, limit, offset, has_more: (count || 0) > offset + limit },
     })
   } catch (error) {
@@ -119,13 +136,21 @@ export async function POST(request: NextRequest) {
       .select('base_currency, gig_visibility')
       .eq('id', membership.company_id)
       .single()
-    if (companyError || !company || !company.base_currency || !SUPPORTED_CURRENCIES.includes(company.base_currency as SupportedCurrency)) {
+    if (
+      companyError ||
+      !company ||
+      !company.base_currency ||
+      !SUPPORTED_CURRENCIES.includes(company.base_currency as SupportedCurrency)
+    ) {
       return apiError('Unable to verify company currency', 503)
     }
     const baseCurrency = company.base_currency
     if (parsed.data.gig_id) {
-      let gigQuery = supabase.from('gigs').select('id')
-        .eq('id', parsed.data.gig_id).eq('company_id', membership.company_id)
+      let gigQuery = supabase
+        .from('gigs')
+        .select('id')
+        .eq('id', parsed.data.gig_id)
+        .eq('company_id', membership.company_id)
       if (company.gig_visibility !== 'shared') gigQuery = gigQuery.eq('user_id', auth.userId)
       const { data: gig, error: gigError } = await gigQuery.maybeSingle()
       if (gigError) return apiError('Unable to verify linked gig', 503)

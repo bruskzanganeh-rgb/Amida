@@ -736,6 +736,8 @@
       "Prenumeration": "Prenumeration",
       "Övrigt": "Övrigt"
     },
+    "entryKind": "Typ av post",
+    "refund": "Återbetalning",
     "receiptDateAmountRequired": "Ange ett giltigt datum och belopp innan du sparar.",
     "receiptConversionFailed": "Kunde inte räkna om {from} till {to}. Inget sparades. Kvittot och dina uppgifter finns kvar; försök spara igen.",
     "exportSummaryLoadError": "Kunde inte läsa utgifterna. Försök igen.",

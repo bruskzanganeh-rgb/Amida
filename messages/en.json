@@ -736,6 +736,8 @@
       "Prenumeration": "Subscription",
       "Övrigt": "Other"
     },
+    "entryKind": "Entry type",
+    "refund": "Refund",
     "receiptDateAmountRequired": "Enter a valid date and amount before saving.",
     "receiptConversionFailed": "Could not convert {from} to {to}. Nothing was saved. Your receipt and entries are still here; try saving again.",
     "exportSummaryLoadError": "Could not load expenses. Please try again.",

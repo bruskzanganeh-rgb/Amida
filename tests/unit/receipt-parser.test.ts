@@ -224,6 +224,17 @@ describe('parseReceiptWithVision', () => {
     await expect(parseReceiptWithVision('data', 'image/png')).rejects.toThrow('Kunde inte läsa kvitto')
   })
 
+  it('returns refunds as negative amounts whichever sign the model used', async () => {
+    for (const amount of [33.88, -33.88]) {
+      mockCreate.mockResolvedValue(
+        anthropicResponse(JSON.stringify({ ...validReceiptJson(), amount, is_refund: true })),
+      )
+      const result = await parseReceiptWithVision('data', 'image/png')
+      expect(result.amount).toBe(-33.88)
+      expect(result).not.toHaveProperty('is_refund')
+    }
+  })
+
   it('throws with Zod message when AI returns invalid data', async () => {
     const invalidReceipt = { ...validReceiptJson(), amount: -5 }
     mockCreate.mockResolvedValue(anthropicResponse(JSON.stringify(invalidReceipt)))

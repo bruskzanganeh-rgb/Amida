@@ -50,6 +50,7 @@ type DocumentData = {
 }
 
 type AnalyzedFile = {
+  isRefund?: boolean
   id: string
   file: File
   type: 'expense' | 'invoice' | 'document'
@@ -123,6 +124,8 @@ type ImportResult = {
 
 import { EXPENSE_CATEGORIES, categoryLabelStatic } from '@/lib/expenses/categories'
 import { localToday } from '@/lib/dates'
+import { AmountInput, ExpenseKindToggle } from '@/components/expenses/amount-fields'
+import { signedAmount, vatAmounts, withRefundSign } from '@/lib/expenses/signed-amount'
 import { SUPPORTED_CURRENCIES } from '@/lib/currency/exchange'
 import { InvoiceGigSuggestions } from '@/components/finance/invoice-gig-suggestions'
 
@@ -433,7 +436,7 @@ export default function ImportPage() {
           amount: data.total,
         }
       })
-      .filter((e) => e.date && e.supplier && e.amount > 0)
+      .filter((e) => e.date && e.supplier && e.amount)
 
     if (expensesToCheck.length > 0) {
       try {
@@ -528,6 +531,25 @@ export default function ImportPage() {
   // Uppdatera fildata
   const updateFileData = (id: string, dataUpdates: Partial<ExpenseData | InvoiceData | DocumentData>) => {
     setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, data: { ...f.data, ...dataUpdates } } : f)))
+  }
+
+  // Kept on the file too, so the choice survives while the amount is empty.
+  const isRefundFile = (file: AnalyzedFile) => file.isRefund ?? (file.data as ExpenseData).total < 0
+
+  const setRefund = (file: AnalyzedFile, isRefund: boolean) => {
+    const { subtotal, vatAmount, total } = file.data as ExpenseData
+    updateFile(file.id, { isRefund })
+    updateFileData(file.id, {
+      subtotal: withRefundSign(subtotal, isRefund),
+      vatAmount: withRefundSign(vatAmount, isRefund),
+      total: withRefundSign(total, isRefund),
+    })
+  }
+
+  const changeExpenseAmount = (file: AnalyzedFile, field: 'total' | 'subtotal', text: string, negative: boolean) => {
+    setDrafts(file.id, { [field]: text }, [field === 'total' ? 'subtotal' : 'total'])
+    const value = signedAmount(text, negative || isRefundFile(file))
+    updateFileData(file.id, vatAmounts(field, value, (file.data as ExpenseData).vatRate))
   }
 
   // Ändra dokumenttyp
@@ -1022,6 +1044,11 @@ export default function ImportPage() {
                     {/* Inline editable fields */}
                     {file.type === 'expense' ? (
                       <div className="md:ml-8 space-y-3">
+                        <ExpenseKindToggle
+                          isRefund={isRefundFile(file)}
+                          onChange={(refund) => setRefund(file, refund)}
+                          className="max-w-xs"
+                        />
                         {/* Main row: 4 columns */}
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[120px_minmax(0,1fr)_180px_160px] gap-3 items-end">
                           <div>
@@ -1051,19 +1078,11 @@ export default function ImportPage() {
                               {t('amount')}
                             </label>
                             <div className="flex items-center gap-2 mt-1">
-                              <Input
-                                type="number"
-                                step="any"
-                                placeholder="0"
-                                value={draftVal(file.id, 'total', (file.data as ExpenseData).total)}
-                                onChange={(e) => {
-                                  setDrafts(file.id, { total: e.target.value }, ['subtotal'])
-                                  const total = parseFloat(e.target.value) || 0
-                                  const vatRate = (file.data as ExpenseData).vatRate
-                                  const subtotal = Math.round((total / (1 + vatRate / 100)) * 100) / 100
-                                  const vatAmount = Math.round((total - subtotal) * 100) / 100
-                                  updateFileData(file.id, { total, subtotal, vatAmount })
-                                }}
+                              <AmountInput
+                                aria-label={t('amount')}
+                                value={draftVal(file.id, 'total', Math.abs((file.data as ExpenseData).total))}
+                                onRefund={() => setRefund(file, true)}
+                                onValueChange={(text, negative) => changeExpenseAmount(file, 'total', text, negative)}
                                 className="h-9 font-mono text-sm"
                               />
                               <span className="text-sm text-muted-foreground font-medium w-10">
@@ -1139,18 +1158,13 @@ export default function ImportPage() {
                               <label className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
                                 {t('net')}
                               </label>
-                              <Input
-                                type="number"
-                                step="any"
-                                placeholder="0"
-                                value={draftVal(file.id, 'subtotal', (file.data as ExpenseData).subtotal)}
-                                onChange={(e) => {
-                                  setDrafts(file.id, { subtotal: e.target.value }, ['total'])
-                                  const subtotal = parseFloat(e.target.value) || 0
-                                  const vatRate = (file.data as ExpenseData).vatRate
-                                  const vatAmount = Math.round(subtotal * (vatRate / 100) * 100) / 100
-                                  updateFileData(file.id, { subtotal, vatAmount, total: subtotal + vatAmount })
-                                }}
+                              <AmountInput
+                                aria-label={t('net')}
+                                value={draftVal(file.id, 'subtotal', Math.abs((file.data as ExpenseData).subtotal))}
+                                onRefund={() => setRefund(file, true)}
+                                onValueChange={(text, negative) =>
+                                  changeExpenseAmount(file, 'subtotal', text, negative)
+                                }
                                 className="h-9 mt-1 font-mono text-sm bg-background"
                               />
                             </div>
@@ -1163,9 +1177,8 @@ export default function ImportPage() {
                                 onValueChange={(value) => {
                                   setDrafts(file.id, {}, ['total'])
                                   const vatRate = parseInt(value)
-                                  const subtotal = (file.data as ExpenseData).subtotal
-                                  const vatAmount = Math.round(subtotal * (vatRate / 100) * 100) / 100
-                                  updateFileData(file.id, { vatRate, vatAmount, total: subtotal + vatAmount })
+                                  const { subtotal } = file.data as ExpenseData
+                                  updateFileData(file.id, { vatRate, ...vatAmounts('subtotal', subtotal, vatRate) })
                                 }}
                               >
                                 <SelectTrigger className="h-9 mt-1 bg-background">
@@ -1186,7 +1199,7 @@ export default function ImportPage() {
                               <Input
                                 type="number"
                                 step="0.01"
-                                value={(file.data as ExpenseData).vatAmount}
+                                value={Math.abs((file.data as ExpenseData).vatAmount) || 0}
                                 disabled
                                 className="h-9 mt-1 font-mono text-sm bg-muted cursor-not-allowed"
                               />

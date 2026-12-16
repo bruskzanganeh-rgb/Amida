@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { extractText } from 'unpdf'
 import { logAiUsage } from '@/lib/ai/usage-logger'
 import { EXPENSE_CATEGORIES } from '@/lib/expenses/categories'
+import { withRefundSign } from '@/lib/expenses/signed-amount'
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -15,10 +16,11 @@ const ExpenseDataSchema = z.object({
     .regex(/^\d{4}-\d{2}-\d{2}$/)
     .nullable(),
   supplier: z.string(),
-  subtotal: z.number().nonnegative(),
+  // Negative for refunds and credit notes.
+  subtotal: z.number(),
   vatRate: z.number().nonnegative(),
-  vatAmount: z.number().nonnegative(),
-  total: z.number().nonnegative(),
+  vatAmount: z.number(),
+  total: z.number(),
   currency: z.enum(['SEK', 'EUR', 'USD', 'GBP', 'DKK', 'NOK', 'CHF', 'CZK', 'PLN', 'BRL']),
   category: z.enum(EXPENSE_CATEGORIES),
   notes: z.string().optional(),
@@ -99,6 +101,8 @@ En faktura med "Kundfaktura" i titeln som är ställd till "${companyName}" = UT
 En faktura med fakturanummer som är ställd till "${companyName}" = UTGIFT.
 Det spelar ingen roll om det står "Faktura" — om "${companyName}" är mottagaren är det en kostnad, inte en intäkt.
 
+**ÅTERBETALNING:** En återbetalning eller kreditnota från en leverantör TILL "${companyName}" är en UTGIFT (expense) med isRefund true, aldrig en inkomst.
+
 **INKOMST** (invoice) - BARA fakturor som "${companyName}" själv har SKICKAT:
 - "${companyName}" står tydligt som AVSÄNDARE/UTSTÄLLARE (inte mottagare!)
 - "${companyName}":s bankgiro/kontonummer anges för inbetalning
@@ -124,6 +128,7 @@ Det spelar ingen roll om det står "Faktura" — om "${companyName}" är mottaga
 - vatRate: 0, 6, 12, eller 25 (default: 25 för Sverige)
 - vatAmount: Momsbelopp (om bara total finns: total - subtotal)
 - total: Totalbelopp inkl moms
+- isRefund: true bara när dokumentet i sig är en återbetalning eller kreditnota (Refund, Credit note, Kreditfaktura, Återbetalning), annars false. När den är true ska subtotal, vatAmount och total vara de ÅTERBETALDA/KREDITERADE beloppen som positiva tal, INTE ursprunglig totalsumma, betalt belopp eller justerad summa. En rabatt eller en krediterad rad på en faktura som fortfarande ska betalas är ingen återbetalning
 - currency: SEK/EUR/USD/GBP/DKK/NOK/CHF/CZK/PLN/BRL (default: SEK)
 - category: Välj EN engelsk nyckel från: travel, food, hotel, instrument, sheet_music, equipment, office, phone, subscription, accounting, loan, bank, insurance, representation, training, interest, subcontractor, other
 - notes: Kort beskrivning
@@ -416,14 +421,10 @@ function parseAIResponse(message: Anthropic.Message): ClassifiedDocument {
       parsed.data.category = normalizeCategory(parsed.data.category)
 
       // Hantera moms - beräkna saknade värden
-      const total = Number(parsed.data.total ?? parsed.data.amount ?? 0) || 0
+      const signedTotal = Number(parsed.data.total ?? parsed.data.amount ?? 0) || 0
+      const isRefund = parsed.data.isRefund === true || signedTotal < 0
+      const total = Math.abs(signedTotal)
       const vatRate = parsed.data.vatRate != null ? Number(parsed.data.vatRate) : 25
-
-      if (total < 0) {
-        throw new Error(
-          'This document contains a credit or refund. Automatic import does not support negative totals; review it manually. Nothing was imported.',
-        )
-      }
 
       if (parsed.data.subtotal != null && parsed.data.vatAmount != null) {
         parsed.data.subtotal = Number(parsed.data.subtotal) || 0
@@ -440,6 +441,11 @@ function parseAIResponse(message: Anthropic.Message): ClassifiedDocument {
         parsed.data.total = 0
       }
       parsed.data.vatRate = vatRate
+      if (isRefund) {
+        for (const field of ['subtotal', 'vatAmount', 'total']) {
+          parsed.data[field] = withRefundSign(parsed.data[field], true)
+        }
+      }
 
       // Ta bort gamla amount fältet om det finns
       delete parsed.data.amount

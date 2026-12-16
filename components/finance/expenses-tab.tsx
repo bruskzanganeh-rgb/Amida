@@ -275,9 +275,10 @@ export default function ExpensesTab() {
       const { data, error } = await supabase
         .from('expenses')
         .update({ sent_to_accountant_at: sent ? new Date().toISOString() : null })
-        .in('id', requestedIds).select('id')
-      const confirmedIds = new Set((data || []).map(row => row.id))
-      if (error || requestedIds.some(id => !confirmedIds.has(id))) throw new Error('Incomplete expense update')
+        .in('id', requestedIds)
+        .select('id')
+      const confirmedIds = new Set((data || []).map((row) => row.id))
+      if (error || requestedIds.some((id) => !confirmedIds.has(id))) throw new Error('Incomplete expense update')
       toast.success(sent ? tt('markedSentToAccountant') : tt('unmarkedSentToAccountant'))
       clearSelection()
     } catch {
@@ -391,15 +392,30 @@ export default function ExpensesTab() {
     })
   }
 
-  const availableChartCurrencies = useMemo(() => expenseTotals(expenses, baseCurrencyCode).map(total => total.currency), [expenses, baseCurrencyCode])
-  const selectedChartCurrency = chartCurrency !== null && availableChartCurrencies.includes(chartCurrency)
-    ? chartCurrency : availableChartCurrencies.includes(baseCurrencyCode) ? baseCurrencyCode : (availableChartCurrencies[0] ?? baseCurrencyCode)
+  const availableChartCurrencies = useMemo(
+    () => expenseTotals(expenses, baseCurrencyCode).map((total) => total.currency),
+    [expenses, baseCurrencyCode],
+  )
+  const selectedChartCurrency =
+    chartCurrency !== null && availableChartCurrencies.includes(chartCurrency)
+      ? chartCurrency
+      : availableChartCurrencies.includes(baseCurrencyCode)
+        ? baseCurrencyCode
+        : (availableChartCurrencies[0] ?? baseCurrencyCode)
   const currencyLabel = (currency: string) => currency || t('unknownCurrency')
-  const yearlyData = useMemo(() => years.map(year => {
-    const yearExpenses = expenses.filter(e => parseLocalDate(e.date).getFullYear() === year)
-    const total = expenseTotals(yearExpenses, baseCurrencyCode).find(item => item.currency === selectedChartCurrency)?.amount ?? 0
-    return { year: year.toString(), total, count: yearExpenses.length }
-  }).sort((a,b) => parseInt(a.year)-parseInt(b.year)), [years, expenses, baseCurrencyCode, selectedChartCurrency])
+  const yearlyData = useMemo(
+    () =>
+      years
+        .map((year) => {
+          const yearExpenses = expenses.filter((e) => parseLocalDate(e.date).getFullYear() === year)
+          const total =
+            expenseTotals(yearExpenses, baseCurrencyCode).find((item) => item.currency === selectedChartCurrency)
+              ?.amount ?? 0
+          return { year: year.toString(), total, count: yearExpenses.length }
+        })
+        .sort((a, b) => parseInt(a.year) - parseInt(b.year)),
+    [years, expenses, baseCurrencyCode, selectedChartCurrency],
+  )
 
   useEffect(() => {
     function handleUpload() {
@@ -556,54 +572,70 @@ export default function ExpensesTab() {
 
   const hasFilteredResults = activeFilters.length > 0 || searchQuery.trim().length > 0
 
-  const yearlyChart = yearlyData.length > 0 ? (
-            <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground flex items-center gap-2">
-                  <BarChart3 className="h-4 w-4" />
-                  {t('expensesPerYear')} · {currencyLabel(selectedChartCurrency)}
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                {availableChartCurrencies.length > 1 && <Select value={selectedChartCurrency || 'unknown'} onValueChange={value => setChartCurrency(value === 'unknown' ? '' : value)}>
-                  <SelectTrigger aria-label={t('chartCurrency')} className="w-44 mb-3"><SelectValue /></SelectTrigger>
-                  <SelectContent>{availableChartCurrencies.map(currency => <SelectItem key={currency || 'unknown'} value={currency || 'unknown'}>{currencyLabel(currency)}</SelectItem>)}</SelectContent>
-                </Select>}
-                <div className="h-[120px]">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={yearlyData} margin={{ top: 5, right: 5, bottom: 5, left: 5 }}>
-                      <XAxis dataKey="year" tick={{ fontSize: 12 }} axisLine={false} tickLine={false} />
-                      <YAxis
-                        tick={{ fontSize: 10 }}
-                        axisLine={false}
-                        tickLine={false}
-                        tickFormatter={(value) => new Intl.NumberFormat(formatLocale, { notation: 'compact', maximumFractionDigits: 1 }).format(value)}
-                        width={40}
-                      />
-                      <Tooltip
-                        formatter={(value: number) => [
-                          `${value.toLocaleString(formatLocale)} ${currencyLabel(selectedChartCurrency)}`,
-                          tc('total'),
-                        ]}
-                        labelFormatter={(label) => `${t('year')} ${label}`}
-                        contentStyle={{
-                          backgroundColor: 'var(--popover)',
-                          border: 'none',
-                          borderRadius: '8px',
-                          boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
-                        }}
-                      />
-                      <Bar dataKey="total" radius={[4, 4, 0, 0]} isAnimationActive={!reducedMotion}>
-                        {yearlyData.map((entry, index) => (
-                          <Cell key={`cell-${index}`} fill={entry.year === yearFilter ? '#3b82f6' : '#93c5fd'} />
-                        ))}
-                      </Bar>
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              </CardContent>
-            </Card>
-  ) : null
+  const yearlyChart =
+    yearlyData.length > 0 ? (
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm font-medium text-muted-foreground flex items-center gap-2">
+            <BarChart3 className="h-4 w-4" />
+            {t('expensesPerYear')} · {currencyLabel(selectedChartCurrency)}
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {availableChartCurrencies.length > 1 && (
+            <Select
+              value={selectedChartCurrency || 'unknown'}
+              onValueChange={(value) => setChartCurrency(value === 'unknown' ? '' : value)}
+            >
+              <SelectTrigger aria-label={t('chartCurrency')} className="w-44 mb-3">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {availableChartCurrencies.map((currency) => (
+                  <SelectItem key={currency || 'unknown'} value={currency || 'unknown'}>
+                    {currencyLabel(currency)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+          <div className="h-[120px]">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={yearlyData} margin={{ top: 5, right: 5, bottom: 5, left: 5 }}>
+                <XAxis dataKey="year" tick={{ fontSize: 12 }} axisLine={false} tickLine={false} />
+                <YAxis
+                  tick={{ fontSize: 10 }}
+                  axisLine={false}
+                  tickLine={false}
+                  tickFormatter={(value) =>
+                    new Intl.NumberFormat(formatLocale, { notation: 'compact', maximumFractionDigits: 1 }).format(value)
+                  }
+                  width={40}
+                />
+                <Tooltip
+                  formatter={(value: number) => [
+                    `${value.toLocaleString(formatLocale)} ${currencyLabel(selectedChartCurrency)}`,
+                    tc('total'),
+                  ]}
+                  labelFormatter={(label) => `${t('year')} ${label}`}
+                  contentStyle={{
+                    backgroundColor: 'var(--popover)',
+                    border: 'none',
+                    borderRadius: '8px',
+                    boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
+                  }}
+                />
+                <Bar dataKey="total" radius={[4, 4, 0, 0]} isAnimationActive={!reducedMotion}>
+                  {yearlyData.map((entry, index) => (
+                    <Cell key={`cell-${index}`} fill={entry.year === yearFilter ? '#3b82f6' : '#93c5fd'} />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </CardContent>
+      </Card>
+    ) : null
 
   return (
     <PageTransition className="lg:flex-1 lg:min-h-0 lg:flex lg:flex-col">
@@ -657,7 +689,11 @@ export default function ExpensesTab() {
                   ? t('myTotalExpenses')
                   : t('totalExpenses')
             }
-            value={totalExpenses.map(total => `${total.amount.toLocaleString(formatLocale)} ${currencyLabel(total.currency)}`).join(' · ') || `0 ${baseCurrencyCode}`}
+            value={
+              totalExpenses
+                .map((total) => `${total.amount.toLocaleString(formatLocale)} ${currencyLabel(total.currency)}`)
+                .join(' · ') || `0 ${baseCurrencyCode}`
+            }
             subtext={totalExpenses.length > 1 ? t('separateCurrencyTotals') : undefined}
           />
 
@@ -766,7 +802,12 @@ export default function ExpensesTab() {
                   <>
                     <p>{t('noExpensesYet')}</p>
                     <p className="text-sm">{t('uploadOrImportHint')}</p>
-                    <Button variant="outline" size="sm" className="mt-3 amida-primary-create" onClick={() => setShowUploadDialog(true)}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="mt-3 amida-primary-create"
+                      onClick={() => setShowUploadDialog(true)}
+                    >
                       <Upload className="h-4 w-4 mr-1" />
                       {t('uploadReceipt')}
                     </Button>
@@ -806,13 +847,24 @@ export default function ExpensesTab() {
                                 {categoryLabel(expense.category, t)}
                               </Badge>
                             )}
-                            {expense.is_private && (
-                              expense.reimbursement_payer_name ? (
-                                <span className="block max-w-full whitespace-normal text-xs font-normal text-muted-foreground [overflow-wrap:anywhere]">{t('paidByName', { name: expense.reimbursement_payer_name })}</span>
-                              ) : (
-                                <Badge variant="outline" className="text-xs border-dashed text-muted-foreground">{t('private')}</Badge>
-                              )
+                            {expense.amount < 0 && (
+                              <Badge
+                                variant="outline"
+                                className="text-xs border-emerald-600/40 text-emerald-700 dark:text-emerald-400"
+                              >
+                                {t('refund')}
+                              </Badge>
                             )}
+                            {expense.is_private &&
+                              (expense.reimbursement_payer_name ? (
+                                <span className="block max-w-full whitespace-normal text-xs font-normal text-muted-foreground [overflow-wrap:anywhere]">
+                                  {t('paidByName', { name: expense.reimbursement_payer_name })}
+                                </span>
+                              ) : (
+                                <Badge variant="outline" className="text-xs border-dashed text-muted-foreground">
+                                  {t('private')}
+                                </Badge>
+                              ))}
                             {expense.sent_to_accountant_at && (
                               <Badge className="text-xs bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-300">
                                 {t('sentToAccountant')}
@@ -838,11 +890,13 @@ export default function ExpensesTab() {
                               formatLocale,
                             )}
                           </span>
-                          {expense.currency && expense.currency !== baseCurrencyCode && expense.amount_base !== null && (
-                            <p className="text-xs text-muted-foreground">
-                              {expense.amount_base.toLocaleString(formatLocale)} {baseCurrencySymbol}
-                            </p>
-                          )}
+                          {expense.currency &&
+                            expense.currency !== baseCurrencyCode &&
+                            expense.amount_base !== null && (
+                              <p className="text-xs text-muted-foreground">
+                                {expense.amount_base.toLocaleString(formatLocale)} {baseCurrencySymbol}
+                              </p>
+                            )}
                         </div>
                       </div>
                       {(expense.notes || expense.attachment_url) && (
@@ -917,29 +971,52 @@ export default function ExpensesTab() {
                               aria-label={t('selectRow')}
                             />
                           </TableCell>
-                          <TableCell className="whitespace-normal">{format(parseLocalDate(expense.date), 'PPP', { locale: dateLocale })}</TableCell>
+                          <TableCell className="whitespace-normal">
+                            {format(parseLocalDate(expense.date), 'PPP', { locale: dateLocale })}
+                          </TableCell>
                           <TableCell className="font-medium whitespace-normal">
                             <div className="flex min-w-0 flex-col items-start gap-1">
-                              <span className="line-clamp-2 break-words [overflow-wrap:anywhere]" title={expense.supplier || undefined}>{expense.supplier}</span>
-                              {expense.is_private && (
-                                expense.reimbursement_payer_name ? (
-                                <span className="block max-w-full whitespace-normal text-xs font-normal text-muted-foreground [overflow-wrap:anywhere]">{t('paidByName', { name: expense.reimbursement_payer_name })}</span>
-                              ) : (
-                                <Badge variant="outline" className="text-xs border-dashed text-muted-foreground">{t('private')}</Badge>
-                              )
+                              <span
+                                className="line-clamp-2 break-words [overflow-wrap:anywhere]"
+                                title={expense.supplier || undefined}
+                              >
+                                {expense.supplier}
+                              </span>
+                              {expense.amount < 0 && (
+                                <Badge
+                                  variant="outline"
+                                  className="text-xs border-emerald-600/40 text-emerald-700 dark:text-emerald-400"
+                                >
+                                  {t('refund')}
+                                </Badge>
                               )}
+                              {expense.is_private &&
+                                (expense.reimbursement_payer_name ? (
+                                  <span className="block max-w-full whitespace-normal text-xs font-normal text-muted-foreground [overflow-wrap:anywhere]">
+                                    {t('paidByName', { name: expense.reimbursement_payer_name })}
+                                  </span>
+                                ) : (
+                                  <Badge variant="outline" className="text-xs border-dashed text-muted-foreground">
+                                    {t('private')}
+                                  </Badge>
+                                ))}
                             </div>
                           </TableCell>
                           <TableCell>
                             {expense.category ? (
-                              <Badge variant="outline" className="max-w-full whitespace-normal text-left">{categoryLabel(expense.category, t)}</Badge>
+                              <Badge variant="outline" className="max-w-full whitespace-normal text-left">
+                                {categoryLabel(expense.category, t)}
+                              </Badge>
                             ) : (
                               <span className="text-sm text-muted-foreground">-</span>
                             )}
                           </TableCell>
                           <TableCell>
                             {expense.gig ? (
-                              <Badge variant="secondary" className="max-w-full text-xs whitespace-normal break-words [overflow-wrap:anywhere] text-left">
+                              <Badge
+                                variant="secondary"
+                                className="max-w-full text-xs whitespace-normal break-words [overflow-wrap:anywhere] text-left"
+                              >
                                 {expense.gig.client?.name ||
                                   expense.gig.project_name ||
                                   format(parseLocalDate(expense.gig.date), 'd MMM', { locale: dateLocale })}
@@ -954,9 +1031,11 @@ export default function ExpensesTab() {
                                 <span>
                                   {formatCurrency(expense.amount, expense.currency as SupportedCurrency, formatLocale)}
                                 </span>
-                                {expense.amount_base !== null && <span className="block text-xs text-muted-foreground">
-                                  ({expense.amount_base.toLocaleString(formatLocale)} {baseCurrencySymbol})
-                                </span>}
+                                {expense.amount_base !== null && (
+                                  <span className="block text-xs text-muted-foreground">
+                                    ({expense.amount_base.toLocaleString(formatLocale)} {baseCurrencySymbol})
+                                  </span>
+                                )}
                               </div>
                             ) : (
                               <span>
@@ -965,11 +1044,18 @@ export default function ExpensesTab() {
                             )}
                           </TableCell>
                           <TableCell className="whitespace-normal">
-                            <span className="text-sm text-muted-foreground line-clamp-2 break-words [overflow-wrap:anywhere]">{expense.notes || '-'}</span>
+                            <span className="text-sm text-muted-foreground line-clamp-2 break-words [overflow-wrap:anywhere]">
+                              {expense.notes || '-'}
+                            </span>
                           </TableCell>
                           {isSharedMode && (
                             <TableCell>
-                              <span className="block truncate text-xs text-muted-foreground" title={getMemberLabel(expense.user_id)}>{getMemberLabel(expense.user_id)}</span>
+                              <span
+                                className="block truncate text-xs text-muted-foreground"
+                                title={getMemberLabel(expense.user_id)}
+                              >
+                                {getMemberLabel(expense.user_id)}
+                              </span>
                             </TableCell>
                           )}
                           <TableCell className="text-center">
@@ -1075,7 +1161,12 @@ export default function ExpensesTab() {
               <div className="absolute top-2 right-2 z-10 flex gap-1">
                 {previewUrl && (
                   <button
-                    onClick={() => previewUrl && downloadFile(previewUrl, `kvitto.${previewIsPdf ? 'pdf' : 'jpg'}`).catch(() => toast.error(t('exportFailed')))}
+                    onClick={() =>
+                      previewUrl &&
+                      downloadFile(previewUrl, `kvitto.${previewIsPdf ? 'pdf' : 'jpg'}`).catch(() =>
+                        toast.error(t('exportFailed')),
+                      )
+                    }
                     className="p-2 bg-black/50 hover:bg-black/70 rounded-full text-white transition-colors"
                     title={tc('download')}
                   >
